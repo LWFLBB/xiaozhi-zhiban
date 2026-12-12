@@ -17,6 +17,8 @@
 #ifndef PLATFORM_POWER_H
 #define PLATFORM_POWER_H
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -63,6 +65,25 @@ int platform_media_play_file(const char *path);
  * @return 1=播放线程在跑, 0=空闲
  */
 int platform_media_is_playing(void);
+
+/**
+ * @brief 设备端搜索并播放酷我免费音乐/儿歌（异步，TTS播完后自动起播）
+ * @param query 歌曲名或关键词（UTF-8）
+ * @param out_title 成功时写入歌曲名（含歌手）
+ * @param out_title_sz 缓冲区长度
+ * @return 0=找到歌曲并已开始下载播放，-1=未找到或失败
+ */
+int platform_music_play_song(const char *query, char *out_title, size_t out_title_sz);
+
+/**
+ * @brief 立即停止当前正在播放的音乐
+ */
+void platform_music_stop(void);
+
+/**
+ * @brief 查询音乐是否正在播放
+ */
+int platform_music_is_playing(void);
 
 #ifdef __cplusplus
 }

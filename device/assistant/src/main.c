@@ -959,6 +959,7 @@ static void on_wakeup_event(int wakeup_type, void *user_data)
     }
 
     PLOG_I("WAKEUP", "检测到唤醒! type=%d", wakeup_type);
+    platform_music_stop();
     app->pending_wakeup = 1;
     app->pending_wakeup_type = wakeup_type;
 
@@ -3170,6 +3171,8 @@ int main(int argc, char *argv[])
         }
 
         /* 处理各类挂起事件 */
+        if (app->pending_key_exit || app->pending_key_home)
+            platform_music_stop();
         process_pending_wakeup(app);
         process_pending_key(app, &app->pending_key_exit, "BACK键退出", "user_key_exit");
         process_pending_key(app, &app->pending_key_home, "HOME键", "user_key_home");

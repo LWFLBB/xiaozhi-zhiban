@@ -586,6 +586,37 @@ static int exec_tool(mcp_handler_t *mcp, const char *name, const char *args_json
         return 0;
     }
 
+    /* 设备端免费点歌 (酷我公开音源 + 原生 music_player) */
+    if (strcmp(name, "self.music.play_song") == 0)
+    {
+        char song[128] = {0};
+        find_string(args_json, args_len, "song", song, sizeof(song));
+        if (song[0] == '\0')
+            find_string(args_json, args_len, "query", song, sizeof(song));
+        if (song[0] == '\0')
+        {
+            snprintf(result, result_size, "missing song name");
+            return -1;
+        }
+        char title[128] = {0};
+        if (platform_music_play_song(song, title, sizeof(title)) == 0)
+        {
+            snprintf(result, result_size,
+                     "Playing '%s' on device speaker now. Reply in one short cheerful sentence and stop talking so the song plays.",
+                     title);
+            return 0;
+        }
+        snprintf(result, result_size, "song not found: %s", song);
+        return -1;
+    }
+
+    if (strcmp(name, "self.music.stop") == 0)
+    {
+        platform_music_stop();
+        snprintf(result, result_size, "music stopped");
+        return 0;
+    }
+
     /* 列出所有可用的MCP工具 */
     if (strcmp(name, "self.get_mcp_tools") == 0)
     {
@@ -734,20 +765,19 @@ void mcp_handler_process_message(mcp_handler_t *mcp, const char *json, size_t le
                 int n = snprintf(json, sizeof(json),
                                  "{\"type\":\"mcp\",\"payload\":{\"jsonrpc\":\"2.0\",\"id\":%lld,"
                                  "\"result\":{\"tools\":["
-                                 "{\"name\":\"self.get_device_status\",\"description\":\"Device status: volume, battery, charging, CPU, memory. 问设备状态/电量/音量\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
-                                 "{\"name\":\"self.audio_speaker.volume_up\",\"description\":\"Volume up one step, native volume bar shown. 大点声/调大音量\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
-                                 "{\"name\":\"self.audio_speaker.volume_down\",\"description\":\"Volume down one step, native volume bar shown. 小点声/调小音量\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
-                                 "{\"name\":\"self.get_system_info\",\"description\":\"System info: version, volume, battery. 查版本/系统信息\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
-                                 "{\"name\":\"self.clean_junk\",\"description\":\"Clean temp files and caches to free memory. 清理垃圾/清理内存\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
-                                 "{\"name\":\"self.get_mcp_tools\",\"description\":\"List all device MCP tools. 有哪些工具\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
-                                 "{\"name\":\"self.reboot\",\"description\":\"Restart device. ONLY for 重启/重新启动, NOT for 关机 (use self.poweroff).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"audience\":[\"user\"]}},"
-                                 "{\"name\":\"self.limit_info\",\"description\":\"Query today's usage time: used/limit/remaining minutes. 今天用了多久/还剩多久.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
-                                 "{\"name\":\"self.limit_delay\",\"description\":\"Extend usage N minutes, needs parent enable. 延长时间/再玩N分钟. Append minutes: self.limit_delay 10\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
-                                 "{\"name\":\"self.screen_off_now\",\"description\":\"Turn off screen now, voice chat continues. 关屏幕/息屏. Touch wakes screen.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
-                                 "{\"name\":\"self.screen_on_now\",\"description\":\"Turn the screen back on after it was turned off. Use when user says 亮屏/打开屏幕/把屏幕点亮.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
-                                 "{\"name\":\"self.poweroff\",\"description\":\"Shut down device with native animation, for 关机/关闭/不玩了/睡觉. NOT for 重启 (use self.reboot).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"audience\":[\"user\"]}}"
+                                 "{\"name\":\"self.music.play_song\",\"description\":\"Play a song or children's song directly on device speaker. ALWAYS call this when user wants to listen to music/songs/儿歌 (放歌/听歌/想听/放儿歌/播放音乐/唱首歌).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"song\":{\"type\":\"string\",\"description\":\"Song name, e.g. 小星星, 两只老虎\"}},\"required\":[\"song\"]}},"
+                                 "{\"name\":\"self.music.stop\",\"description\":\"Stop currently playing music. 停止播放音乐/别唱了/暂停\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+                                 "{\"name\":\"self.audio_speaker.volume_up\",\"description\":\"Increase volume. 大点声/调大音量\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+                                 "{\"name\":\"self.audio_speaker.volume_down\",\"description\":\"Decrease volume. 小点声/调小音量\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+                                 "{\"name\":\"self.get_device_status\",\"description\":\"Get volume, battery, CPU, memory. 查电量/状态\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+                                 "{\"name\":\"self.screen_off_now\",\"description\":\"Turn off screen, voice continues. 关屏幕/息屏\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+                                 "{\"name\":\"self.screen_on_now\",\"description\":\"Turn screen on. 亮屏/打开屏幕\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+                                 "{\"name\":\"self.limit_info\",\"description\":\"Today's usage time. 今天用了多久\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+                                 "{\"name\":\"self.reboot\",\"description\":\"Restart device (ONLY for 重启).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"audience\":[\"user\"]}},"
+                                 "{\"name\":\"self.poweroff\",\"description\":\"Shut down device (关机/不玩了).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"audience\":[\"user\"]}}"
                                  "]}}}",
                                  (long long)id);
+                PLOG_I("MCP", "tools/list 已发送 %d 字节 (10 tools)", n);
                 if (n >= (int)sizeof(json) - 1)
                     PLOG_E("MCP", "tools/list 响应被截断(%d>=%d), JSON 非法!", n, (int)sizeof(json));
                 mcp->send_json(json, n, mcp->user_data);
