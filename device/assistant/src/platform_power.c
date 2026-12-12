@@ -297,24 +297,25 @@ static void *music_play_thread(void *arg)
     music_task_ctx_t *ctx = (music_task_ctx_t *)arg;
     g_music_playing = 1;
 
-    /* 1. 下载 MP3 到 /tmp/zb_music.mp3 (趁 TTS 播报“好的，正在播放...”时并行下载) */
+    /* 1. 下载 MP3 到 /mnt/udisk/zb_music.mp3 (NAND闪存, 不占56MB内存!) */
+    const char *song_path = "/mnt/udisk/zb_music.mp3";
     char cmd[700];
     snprintf(cmd, sizeof(cmd),
-             "wget -q -T 15 -O /tmp/zb_music.mp3 '%s' >/dev/null 2>&1", ctx->url);
+             "wget -q -T 15 -O %s '%s' >/dev/null 2>&1", song_path, ctx->url);
     PLOG_I("MUSIC", "开始下载歌曲: %s", ctx->title);
     int rc = system(cmd);
-    if (rc != 0 || access("/tmp/zb_music.mp3", R_OK) != 0 || g_music_stop_req || ctx->gen != g_music_gen)
+    if (rc != 0 || access(song_path, R_OK) != 0 || g_music_stop_req || ctx->gen != g_music_gen)
     {
         PLOG_W("MUSIC", "歌曲下载失败或已取消 (rc=%d)", rc);
-        unlink("/tmp/zb_music.mp3");
+        unlink(song_path);
         if (ctx->gen == g_music_gen)
             g_music_playing = 0;
         free(ctx);
         return NULL;
     }
 
-    /* 2. 等小智回复语音 (Speaking) 播完，最多等 10 秒 */
-    for (int w = 0; w < 40 && !g_music_stop_req && ctx->gen == g_music_gen; w++)
+    /* 2. 等小智回复语音 (Speaking) 播完，最多等 12 秒 */
+    for (int w = 0; w < 48 && !g_music_stop_req && ctx->gen == g_music_gen; w++)
     {
         FILE *sf = fopen("/tmp/sair_status.json", "r");
         int still_speaking = 0;
@@ -334,25 +335,42 @@ static void *music_play_thread(void *arg)
 
     if (g_music_stop_req || ctx->gen != g_music_gen)
     {
-        unlink("/tmp/zb_music.mp3");
+        unlink(song_path);
         if (ctx->gen == g_music_gen)
             g_music_playing = 0;
         free(ctx);
         return NULL;
     }
 
-    /* 3. 通知 sair 结束当前会话进入 Idle，避免播歌时麦克风录进歌声发给 ASR */
+    /* 3. 先通知 sair 结束当前会话，并等到状态彻底回到 Idle 再多等 2 秒，
+     *    彻底避开 sair Cleaning 阶段与 music_player 的 audio_service 死锁 */
     FILE *cf = fopen("/tmp/sair_cmd.json", "w");
     if (cf)
     {
         fputs("{\"cmd\":\"abort\"}", cf);
         fclose(cf);
     }
-    usleep(600 * 1000);
+    for (int w = 0; w < 24 && !g_music_stop_req && ctx->gen == g_music_gen; w++)
+    {
+        usleep(250 * 1000);
+        FILE *sf = fopen("/tmp/sair_status.json", "r");
+        if (sf)
+        {
+            char sb[256] = {0};
+            size_t n = fread(sb, 1, sizeof(sb) - 1, sf);
+            sb[n] = '\0';
+            fclose(sf);
+            if (strstr(sb, "\"Idle\""))
+                break;
+        }
+    }
+    /* 等 Cleaning 和唤醒冷却彻底走完 */
+    for (int w = 0; w < 8 && !g_music_stop_req && ctx->gen == g_music_gen; w++)
+        usleep(250 * 1000);
 
     if (g_music_stop_req || ctx->gen != g_music_gen)
     {
-        unlink("/tmp/zb_music.mp3");
+        unlink(song_path);
         if (ctx->gen == g_music_gen)
             g_music_playing = 0;
         free(ctx);
@@ -365,7 +383,9 @@ static void *music_play_thread(void *arg)
         void *mp = s_f_open();
         if (mp)
         {
-            if (s_f_set(mp, "file:///tmp/zb_music.mp3") >= 0 && s_f_play(mp) >= 0)
+            char furl[128];
+            snprintf(furl, sizeof(furl), "file://%s", song_path);
+            if (s_f_set(mp, furl) >= 0 && s_f_play(mp) >= 0)
             {
                 PLOG_I("MUSIC", "正式起播: %s", ctx->title);
                 int prev_cur = -1;
@@ -399,7 +419,7 @@ static void *music_play_thread(void *arg)
     }
 
     PLOG_I("MUSIC", "播放结束: %s", ctx->title);
-    unlink("/tmp/zb_music.mp3");
+    unlink(song_path);
     if (ctx->gen == g_music_gen)
         g_music_playing = 0;
     free(ctx);
