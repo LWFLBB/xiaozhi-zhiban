@@ -163,6 +163,15 @@ static int load_config(void)
                     snprintf(g_custom_wake_thresh, sizeof(g_custom_wake_thresh), "%s", line + 14);
             }
             fclose(wf);
+            if (g_main_wake_word[0] && strcmp(g_main_wake_word, "zhi ban zhi ban") != 0 &&
+                strstr(g_main_wake_word, "zhi ban zhi ban") == NULL)
+            {
+                set_config("MAIN_WAKE_WORD", g_main_wake_word, (int)strlen(g_main_wake_word) + 1);
+                const char *mth = g_main_wake_thresh[0] ? g_main_wake_thresh : "0.24";
+                set_config("MAIN_WAKE_THRESH", mth, (int)strlen(mth) + 1);
+                const char *dchk = "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0";
+                set_config("DCHECK_CONFIG", dchk, (int)strlen(dchk) + 1);
+            }
             if (g_custom_wake_word[0])
             {
                 set_config("CUSTOM_WAKE_WORD", g_custom_wake_word, (int)strlen(g_custom_wake_word) + 1);
