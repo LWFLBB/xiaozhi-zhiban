@@ -607,7 +607,13 @@ static int mhttp_fetch_internal(const char *start_url, mhttp_sink_t *sink, int t
         /* 读取正文（支持普通流与 chunked） */
         char *body_start = hdr_end + 4;
         size_t rem_len = hlen - (size_t)(body_start - hdr);
-        char io_buf[4096];
+        char *io_buf = (char *)malloc(16384);
+        if (!io_buf)
+        {
+            mhttp_close(conn);
+            free(conn);
+            return -1;
+        }
 
         if (!is_chunked)
         {
@@ -615,6 +621,7 @@ static int mhttp_fetch_internal(const char *start_url, mhttp_sink_t *sink, int t
             {
                 if (sink->write_fn(sink->ud, body_start, rem_len) != 0)
                 {
+                    free(io_buf);
                     mhttp_close(conn);
                     free(conn);
                     return -1;
@@ -625,11 +632,12 @@ static int mhttp_fetch_internal(const char *start_url, mhttp_sink_t *sink, int t
             {
                 if (sink->check_abort && (g_music_stop_req || sink->gen != g_music_gen))
                 {
+                    free(io_buf);
                     mhttp_close(conn);
                     free(conn);
                     return -1;
                 }
-                int n = mhttp_read_some(conn, io_buf, sizeof(io_buf));
+                int n = mhttp_read_some(conn, io_buf, 16384);
                 if (n <= 0)
                     break;
                 if (sink->write_fn(sink->ud, io_buf, (size_t)n) != 0)
@@ -639,6 +647,8 @@ static int mhttp_fetch_internal(const char *start_url, mhttp_sink_t *sink, int t
         }
         else
         {
+            free(io_buf);
+            io_buf = NULL;
             /* 轻量 chunked 解码器 */
             size_t cbuf_cap = 8192;
             char *cbuf = (char *)malloc(cbuf_cap);
@@ -737,6 +747,7 @@ static int mhttp_fetch_internal(const char *start_url, mhttp_sink_t *sink, int t
             free(cbuf);
         }
 
+        free(io_buf);
         mhttp_close(conn);
         free(conn);
         return sink->total_written > 0 ? 0 : -1;
@@ -786,6 +797,7 @@ static int music_http_download_file(const char *url, const char *filepath, uint3
     FILE *fp = fopen(filepath, "wb");
     if (!fp)
         return -1;
+    setvbuf(fp, NULL, _IOFBF, 65536);
     mhttp_sink_t sink = {file_sink_write, fp, 1, gen, 0};
     int rc = mhttp_fetch_internal(url, &sink, 15);
     fclose(fp);
@@ -918,7 +930,7 @@ static void *music_play_thread(void *arg)
             if (strstr(sb, "\"Speaking\""))
                 still_speaking = 1;
         }
-        if (!still_speaking && w >= 6)
+        if (!still_speaking && w >= 2)
             break;
         usleep(250 * 1000);
     }
@@ -954,8 +966,8 @@ static void *music_play_thread(void *arg)
                 break;
         }
     }
-    /* 等 Cleaning 和唤醒冷却彻底走完 */
-    for (int w = 0; w < 8 && !g_music_stop_req && ctx->gen == g_music_gen; w++)
+    /* 等 Cleaning 走完（1秒足够，加速起播） */
+    for (int w = 0; w < 4 && !g_music_stop_req && ctx->gen == g_music_gen; w++)
         usleep(250 * 1000);
 
     if (g_music_stop_req || ctx->gen != g_music_gen)
@@ -1168,9 +1180,9 @@ static int resolve_via_kuwo(const char *encoded, const char *query,
     return ok;
 }
 
-static int resolve_via_meting(const char *encoded, const char *query,
-                              char *found_url, size_t url_sz,
-                              char *found_title, size_t title_sz)
+static int resolve_via_qijieya_meting(const char *encoded, const char *query,
+                                      char *found_url, size_t url_sz,
+                                      char *found_title, size_t title_sz)
 {
     char *sbuf = (char *)malloc(24576);
     if (!sbuf)
@@ -1180,7 +1192,7 @@ static int resolve_via_meting(const char *encoded, const char *query,
              "http://music.163.com/api/search/get/web?s=%s&type=1&limit=3",
              encoded);
     int ok = -1;
-    if (music_http_get_buf(api_url, sbuf, 24576, 7) == 0)
+    if (music_http_get_buf(api_url, sbuf, 24576, 5) == 0)
     {
         const char *songs = strstr(sbuf, "\"songs\":[");
         if (songs)
@@ -1192,15 +1204,47 @@ static int resolve_via_meting(const char *encoded, const char *query,
                 if (extract_json_num_range(obj, obj + 256, "id", id, sizeof(id)) == 0)
                 {
                     extract_json_str_range(obj, obj + 256, "name", name, sizeof(name));
-                    snprintf(found_url, url_sz, "https://api.injahow.cn/meting/?type=url&id=%s", id);
+                    snprintf(found_url, url_sz, "https://api.qijieya.cn/meting/?type=url&id=%s", id);
                     snprintf(found_title, title_sz, "%s", name[0] ? name : query);
-                    PLOG_I("MUSIC", "[Meting兜底] 命中: %s (id=%s)", found_title, id);
+                    PLOG_I("MUSIC", "[祈杰Meting] 命中: %s (id=%s)", found_title, id);
                     ok = 0;
                 }
             }
         }
     }
     free(sbuf);
+    return ok;
+}
+
+static int resolve_via_vkeys_qq(const char *encoded, const char *query,
+                                char *found_url, size_t url_sz,
+                                char *found_title, size_t title_sz)
+{
+    char *ubuf = (char *)malloc(4096);
+    if (!ubuf)
+        return -1;
+    char api_url[640];
+    snprintf(api_url, sizeof(api_url),
+             "https://api.vkeys.cn/v2/music/tencent?word=%s&choose=1&quality=4",
+             encoded);
+    int ok = -1;
+    if (music_http_get_buf(api_url, ubuf, 4096, 5) == 0)
+    {
+        char raw[1024] = {0}, name[96] = {0}, singer[64] = {0};
+        if (extract_json_url(ubuf, raw, sizeof(raw)) == 0)
+        {
+            extract_json_str_range(ubuf, NULL, "song", name, sizeof(name));
+            extract_json_str_range(ubuf, NULL, "singer", singer, sizeof(singer));
+            snprintf(found_url, url_sz, "%s", raw);
+            if (singer[0])
+                snprintf(found_title, title_sz, "%s - %s", name[0] ? name : query, singer);
+            else
+                snprintf(found_title, title_sz, "%s", name[0] ? name : query);
+            PLOG_I("MUSIC", "[落月QQ兜底] 命中: %s", found_title);
+            ok = 0;
+        }
+    }
+    free(ubuf);
     return ok;
 }
 
@@ -1220,12 +1264,13 @@ int platform_music_play_song(const char *query, char *out_title, size_t out_titl
     char found_url[1024] = {0};
     char found_title[128] = {0};
 
-    /* 多源顺序自动兜底: 1. GD音乐台(网易云全库) -> 2. 酷我多候选(HTTPS) -> 3. Meting公益源 */
-    if (resolve_via_gdstudio(encoded, query, found_url, sizeof(found_url), found_title, sizeof(found_title)) != 0 &&
-        resolve_via_kuwo(encoded, query, found_url, sizeof(found_url), found_title, sizeof(found_title)) != 0 &&
-        resolve_via_meting(encoded, query, found_url, sizeof(found_url), found_title, sizeof(found_title)) != 0)
+    /* 国内四源极速顺序: 1. 酷我(300ms国内秒搜) -> 2. 祈杰Meting(国内网易云VIP) -> 3. GD音乐台 -> 4. 落月QQ兜底 */
+    if (resolve_via_kuwo(encoded, query, found_url, sizeof(found_url), found_title, sizeof(found_title)) != 0 &&
+        resolve_via_qijieya_meting(encoded, query, found_url, sizeof(found_url), found_title, sizeof(found_title)) != 0 &&
+        resolve_via_gdstudio(encoded, query, found_url, sizeof(found_url), found_title, sizeof(found_title)) != 0 &&
+        resolve_via_vkeys_qq(encoded, query, found_url, sizeof(found_url), found_title, sizeof(found_title)) != 0)
     {
-        PLOG_W("MUSIC", "三源均未解析到可用MP3直链: %s", query);
+        PLOG_W("MUSIC", "四源均未解析到可用MP3直链: %s", query);
         return -1;
     }
 
