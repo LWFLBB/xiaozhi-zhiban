@@ -163,8 +163,14 @@ static int load_config(void)
                     snprintf(g_custom_wake_thresh, sizeof(g_custom_wake_thresh), "%s", line + 14);
             }
             fclose(wf);
-            PLOG_I("WAKEUP", "已加载 /var/upgrade/wake_word.conf: main=[%s] thresh=[%s] custom=[%s]",
-                   g_main_wake_word, g_main_wake_thresh, g_custom_wake_word);
+            if (g_custom_wake_word[0])
+            {
+                set_config("CUSTOM_WAKE_WORD", g_custom_wake_word, (int)strlen(g_custom_wake_word) + 1);
+                const char *cth = g_custom_wake_thresh[0] ? g_custom_wake_thresh : "0.28";
+                set_config("CUSTOM_WAKE_THRESH", cth, (int)strlen(cth) + 1);
+            }
+            PLOG_I("WAKEUP", "已加载 /var/upgrade/wake_word.conf: main=[%s] thresh=[%s] custom=[%s] cthresh=[%s]",
+                   g_main_wake_word, g_main_wake_thresh, g_custom_wake_word, g_custom_wake_thresh);
         }
     }
 
