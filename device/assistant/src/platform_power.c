@@ -239,6 +239,9 @@ static void *alarm_ring_thread(void *arg)
 {
     uint32_t gen = (uint32_t)(uintptr_t)arg;
     g_music_playing = 1;
+    FILE *af = fopen("/tmp/alarm_active", "w");
+    if (af) { fputs("1", af); fclose(af); }
+
     const char *ring_path = (access("/var/upgrade/alarm_ring.mp3", R_OK) == 0)
                                 ? "/var/upgrade/alarm_ring.mp3"
                                 : "/usr/local/resource/swf/alarm/alarm_tts.mp3";
@@ -246,37 +249,36 @@ static void *alarm_ring_thread(void *arg)
     {
         char furl[192];
         snprintf(furl, sizeof(furl), "file://%s", ring_path);
-        /* 最多循环响铃约 60 秒，或随时被触摸/按键/唤醒打断 */
-        for (int round = 0; round < 10 && !g_music_stop_req && gen == g_music_gen; round++)
+        void *mp = s_f_open();
+        if (mp)
         {
-            void *mp = s_f_open();
-            if (!mp)
-                break;
             if (s_f_set(mp, furl) >= 0 && s_f_play(mp) >= 0)
             {
-                PLOG_I("ALARM", "闹钟响铃第 %d 轮: %s", round + 1, ring_path);
+                PLOG_I("ALARM", "闹钟完整播放: %s", ring_path);
                 int prev_cur = -1, stagnant = 0;
-                for (int i = 0; i < 60 && !g_music_stop_req && gen == g_music_gen; i++)
+                /* 完整播放整首歌（最长支持 6 分钟 = 1440 * 250ms），可随时手动打断 */
+                for (int i = 0; i < 1440 && !g_music_stop_req && gen == g_music_gen; i++)
                 {
                     usleep(250 * 1000);
+                    if (g_music_stop_req || gen != g_music_gen)
+                        break;
                     if (!s_f_cur)
                         continue;
                     int cur = s_f_cur(mp);
                     stagnant = (cur == prev_cur) ? stagnant + 1 : 0;
                     prev_cur = cur;
-                    if (stagnant >= 6 && (cur > 0 || i >= 12))
+                    if (stagnant >= 8 && (cur > 0 || i >= 20))
                         break;
                 }
                 s_f_stop(mp);
             }
             s_f_close(mp);
-            for (int w = 0; w < 4 && !g_music_stop_req && gen == g_music_gen; w++)
-                usleep(250 * 1000);
         }
     }
+    unlink("/tmp/alarm_active");
     if (gen == g_music_gen)
         g_music_playing = 0;
-    PLOG_I("ALARM", "闹钟响铃结束");
+    PLOG_I("ALARM", "闹钟播放结束并自动关闭");
     return NULL;
 }
 
