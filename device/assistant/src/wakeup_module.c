@@ -143,6 +143,31 @@ static int load_config(void)
     get_config("LOCAL_COMMAND_WORD", g_local_command_word, sizeof(g_local_command_word));
     get_config("LOCAL_COMMAND_THRESH", g_local_command_thresh, sizeof(g_local_command_thresh));
 
+    /* 支持从 /var/upgrade/wake_word.conf 覆盖唤醒词与阈值（随时免编译修改） */
+    {
+        FILE *wf = fopen("/var/upgrade/wake_word.conf", "r");
+        if (wf)
+        {
+            char line[128];
+            while (fgets(line, sizeof(line), wf))
+            {
+                char *nl = strpbrk(line, "\r\n");
+                if (nl) *nl = '\0';
+                if (strncmp(line, "main=", 5) == 0 && line[5])
+                    snprintf(g_main_wake_word, sizeof(g_main_wake_word), "%s", line + 5);
+                else if (strncmp(line, "thresh=", 7) == 0 && line[7])
+                    snprintf(g_main_wake_thresh, sizeof(g_main_wake_thresh), "%s", line + 7);
+                else if (strncmp(line, "custom=", 7) == 0 && line[7])
+                    snprintf(g_custom_wake_word, sizeof(g_custom_wake_word), "%s", line + 7);
+                else if (strncmp(line, "custom_thresh=", 14) == 0 && line[14])
+                    snprintf(g_custom_wake_thresh, sizeof(g_custom_wake_thresh), "%s", line + 14);
+            }
+            fclose(wf);
+            PLOG_I("WAKEUP", "已加载 /var/upgrade/wake_word.conf: main=[%s] thresh=[%s] custom=[%s]",
+                   g_main_wake_word, g_main_wake_thresh, g_custom_wake_word);
+        }
+    }
+
     /* 读取并解析唤醒模型资源路径 */
     ret = get_config("DUILITE_WAKEUP_RES", g_wakeup_res_path, sizeof(g_wakeup_res_path));
     if (ret < 0 || g_wakeup_res_path[0] == '\0')
