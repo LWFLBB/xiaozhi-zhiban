@@ -617,6 +617,162 @@ static int exec_tool(mcp_handler_t *mcp, const char *name, const char *args_json
         return 0;
     }
 
+    /* 设备端本地闹钟 (/var/upgrade/alarms.conf: HH:MM|repeat|label) */
+    if (strcmp(name, "self.alarm.set") == 0)
+    {
+        int hour = find_int(args_json, args_len, "hour", -1);
+        int minute = find_int(args_json, args_len, "minute", -1);
+        int delay_min = find_int(args_json, args_len, "delay_minutes", -1);
+        char repeat[16] = {0};
+        char label[64] = {0};
+        find_string(args_json, args_len, "repeat", repeat, sizeof(repeat));
+        find_string(args_json, args_len, "label", label, sizeof(label));
+        if (strcmp(repeat, "daily") != 0 && strcmp(repeat, "workday") != 0)
+            snprintf(repeat, sizeof(repeat), "once");
+        if (!label[0])
+            snprintf(label, sizeof(label), "闹钟");
+        /* 清理 label 中的分隔符和换行 */
+        for (char *p = label; *p; p++)
+            if (*p == '|' || *p == '\r' || *p == '\n') *p = ' ';
+
+        if (delay_min > 0 && delay_min <= 1440)
+        {
+            time_t target = time(NULL) + (time_t)delay_min * 60;
+            struct tm tm_t;
+            localtime_r(&target, &tm_t);
+            hour = tm_t.tm_hour;
+            minute = tm_t.tm_min;
+            snprintf(repeat, sizeof(repeat), "once");
+        }
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59)
+        {
+            snprintf(result, result_size, "invalid alarm time");
+            return -1;
+        }
+
+        char lines[10][128];
+        int count = 0;
+        char new_key[16];
+        snprintf(new_key, sizeof(new_key), "%02d:%02d|", hour, minute);
+
+        FILE *rf = fopen("/var/upgrade/alarms.conf", "r");
+        if (rf)
+        {
+            char lbuf[128];
+            while (fgets(lbuf, sizeof(lbuf), rf) && count < 8)
+            {
+                char *nl = strpbrk(lbuf, "\r\n");
+                if (nl) *nl = '\0';
+                if (strlen(lbuf) < 6) continue;
+                /* 同时间去重覆盖 */
+                if (strncmp(lbuf, new_key, 6) == 0) continue;
+                snprintf(lines[count++], sizeof(lines[0]), "%s", lbuf);
+            }
+            fclose(rf);
+        }
+        if (count >= 8) count = 7;
+        snprintf(lines[count++], sizeof(lines[0]), "%02d:%02d|%s|%s", hour, minute, repeat, label);
+
+        FILE *wf = fopen("/var/upgrade/alarms.conf.tmp", "w");
+        if (!wf)
+        {
+            snprintf(result, result_size, "failed to save alarm");
+            return -1;
+        }
+        for (int i = 0; i < count; i++)
+            fprintf(wf, "%s\n", lines[i]);
+        fclose(wf);
+        rename("/var/upgrade/alarms.conf.tmp", "/var/upgrade/alarms.conf");
+
+        snprintf(result, result_size, "Alarm set for %02d:%02d (%s) - %s", hour, minute, repeat, label);
+        return 0;
+    }
+
+    if (strcmp(name, "self.alarm.manage") == 0)
+    {
+        char action[16] = {0};
+        find_string(args_json, args_len, "action", action, sizeof(action));
+        if (strcmp(action, "clear") == 0)
+        {
+            unlink("/var/upgrade/alarms.conf");
+            snprintf(result, result_size, "All alarms cleared");
+            return 0;
+        }
+        if (strcmp(action, "cancel") == 0)
+        {
+            int hour = find_int(args_json, args_len, "hour", -1);
+            int minute = find_int(args_json, args_len, "minute", -1);
+            char lines[10][128];
+            int count = 0, removed = 0;
+            char key[16] = {0};
+            if (hour >= 0 && minute >= 0)
+                snprintf(key, sizeof(key), "%02d:%02d|", hour, minute);
+
+            FILE *rf = fopen("/var/upgrade/alarms.conf", "r");
+            if (rf)
+            {
+                char lbuf[128];
+                while (fgets(lbuf, sizeof(lbuf), rf) && count < 8)
+                {
+                    char *nl = strpbrk(lbuf, "\r\n");
+                    if (nl) *nl = '\0';
+                    if (strlen(lbuf) < 6) continue;
+                    if (key[0] && strncmp(lbuf, key, 6) == 0)
+                    {
+                        removed++;
+                        continue;
+                    }
+                    snprintf(lines[count++], sizeof(lines[0]), "%s", lbuf);
+                }
+                fclose(rf);
+            }
+            if (!key[0] && count > 0)
+            {
+                count--;
+                removed = 1;
+            }
+            if (count == 0)
+            {
+                unlink("/var/upgrade/alarms.conf");
+            }
+            else
+            {
+                FILE *wf = fopen("/var/upgrade/alarms.conf.tmp", "w");
+                if (wf)
+                {
+                    for (int i = 0; i < count; i++)
+                        fprintf(wf, "%s\n", lines[i]);
+                    fclose(wf);
+                    rename("/var/upgrade/alarms.conf.tmp", "/var/upgrade/alarms.conf");
+                }
+            }
+            snprintf(result, result_size, removed ? "Alarm cancelled" : "No matching alarm found");
+            return 0;
+        }
+        /* 默认 list */
+        FILE *rf = fopen("/var/upgrade/alarms.conf", "r");
+        if (!rf)
+        {
+            snprintf(result, result_size, "No alarms set");
+            return 0;
+        }
+        char out[240] = "Alarms: ";
+        char lbuf[128];
+        int cnt = 0;
+        while (fgets(lbuf, sizeof(lbuf), rf))
+        {
+            char *nl = strpbrk(lbuf, "\r\n");
+            if (nl) *nl = '\0';
+            if (strlen(lbuf) < 6) continue;
+            if (cnt > 0 && strlen(out) + 2 < sizeof(out)) strcat(out, "; ");
+            strncat(out, lbuf, sizeof(out) - strlen(out) - 1);
+            cnt++;
+        }
+        fclose(rf);
+        snprintf(result, result_size, "%s", cnt > 0 ? out : "No alarms set");
+        return 0;
+    }
+
     /* 列出所有可用的MCP工具 */
     if (strcmp(name, "self.get_mcp_tools") == 0)
     {
@@ -767,6 +923,8 @@ void mcp_handler_process_message(mcp_handler_t *mcp, const char *json, size_t le
                                  "\"result\":{\"tools\":["
                                  "{\"name\":\"self.music.play_song\",\"description\":\"Play a song or children's song directly on device speaker. ALWAYS call this when user wants to listen to music/songs/儿歌 (放歌/听歌/想听/放儿歌/播放音乐/唱首歌).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"song\":{\"type\":\"string\",\"description\":\"Song name, e.g. 小星星, 两只老虎\"}},\"required\":[\"song\"]}},"
                                  "{\"name\":\"self.music.stop\",\"description\":\"Stop currently playing music. 停止播放音乐/别唱了/暂停\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+                                 "{\"name\":\"self.alarm.set\",\"description\":\"Set a local alarm or countdown timer on device. 定闹钟/设闹钟/几分钟后提醒\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hour\":{\"type\":\"integer\",\"description\":\"Hour 0-23\"},\"minute\":{\"type\":\"integer\",\"description\":\"Minute 0-59\"},\"delay_minutes\":{\"type\":\"integer\",\"description\":\"Optional countdown minutes from now\"},\"repeat\":{\"type\":\"string\",\"description\":\"once, daily, or workday\"},\"label\":{\"type\":\"string\",\"description\":\"Short label, e.g. 起床, 刷牙\"}}}},"
+                                 "{\"name\":\"self.alarm.manage\",\"description\":\"List, cancel, or clear local alarms. 查闹钟/取消闹钟/删除所有闹钟\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"list, cancel, or clear\"},\"hour\":{\"type\":\"integer\"},\"minute\":{\"type\":\"integer\"}},\"required\":[\"action\"]}},"
                                  "{\"name\":\"self.audio_speaker.volume_up\",\"description\":\"Increase volume. 大点声/调大音量\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
                                  "{\"name\":\"self.audio_speaker.volume_down\",\"description\":\"Decrease volume. 小点声/调小音量\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
                                  "{\"name\":\"self.get_device_status\",\"description\":\"Get volume, battery, CPU, memory. 查电量/状态\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"

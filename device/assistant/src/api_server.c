@@ -599,6 +599,18 @@ void api_server_check_commands(void)
         extern void use_limit_play_prompt(void);
         use_limit_play_prompt();
     }
+    else if (strcmp(cmd, "alarm_ring") == 0)
+    {
+        PLOG_I(TAG, "收到闹钟响铃指令");
+        extern int platform_alarm_start(void);
+        platform_alarm_start();
+    }
+    else if (strcmp(cmd, "alarm_stop") == 0)
+    {
+        PLOG_I(TAG, "收到闹钟停止指令");
+        extern void platform_alarm_stop(void);
+        platform_alarm_stop();
+    }
     else if (strcmp(cmd, "poweroff") == 0)
     {
         /* 电池插件低电自护: 原生低电链实测不触发(2026-08-30 深放3.12V硬断电),

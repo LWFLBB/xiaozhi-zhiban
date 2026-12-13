@@ -85,6 +85,16 @@ void platform_music_stop(void);
  */
 int platform_music_is_playing(void);
 
+/**
+ * @brief 启动本地闹钟循环响铃（最多60秒，可随时停止）
+ */
+int platform_alarm_start(void);
+
+/**
+ * @brief 立即停止闹钟响铃
+ */
+void platform_alarm_stop(void);
+
 #ifdef __cplusplus
 }
 #endif
