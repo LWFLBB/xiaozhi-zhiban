@@ -31,4 +31,17 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
 int study_brush_exec(const char *action, const char *slot, int seconds,
                      char *out, size_t out_sz);
 
+/**
+ * @brief 处理 20 以内数学启蒙 & 凑十法十格阵可视化 MCP 工具 (self.study.math)
+ * @param action  "show" | "hint" | "correct" | "close"
+ * @param a       第一个数 (0~20)
+ * @param b       第二个数 (0~20)
+ * @param op      "+" 或 "-"
+ * @param hint    1=显示凑十借位/拆分提示, 0=正常出题
+ * @param out     返回给大模型的文本结果
+ * @param out_sz  缓冲区大小
+ */
+int study_math_exec(const char *action, int a, int b, const char *op, int hint,
+                    char *out, size_t out_sz);
+
 #endif /* STUDY_MODULE_H */

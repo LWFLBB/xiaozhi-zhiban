@@ -624,3 +624,72 @@ int study_brush_exec(const char *action, const char *slot, int seconds,
     snprintf(out, out_sz, "unknown brush action: %s", action);
     return -1;
 }
+
+int study_math_exec(const char *action, int a, int b, const char *op, int hint,
+                    char *out, size_t out_sz)
+{
+    StudyLedger l;
+    ledger_load(&l);
+    long ts = (long)time(NULL);
+
+    if (action && strcmp(action, "close") == 0) {
+        write_card_json("{\"mode\":\"none\",\"ts\":0}\n");
+        snprintf(out, out_sz, "已关闭数学卡片，回到待机时钟。");
+        return 0;
+    }
+
+    char use_op = (op && op[0] == '-') ? '-' : '+';
+    if (a < 0) a = 0;
+    if (a > 20) a = 20;
+    if (b < 0) b = 0;
+    if (b > 20) b = 20;
+    if (use_op == '-' && b > a) {
+        int tmp = a; a = b; b = tmp;
+    }
+    int ans = (use_op == '+') ? (a + b) : (a - b);
+
+    if (action && strcmp(action, "correct") == 0) {
+        l.stars++;
+        ledger_touch_checkin(&l);
+        ledger_save(&l);
+
+        char jbuf[512];
+        snprintf(jbuf, sizeof(jbuf),
+                 "{\"mode\":\"reward\",\"ts\":%ld,\"title\":\"算对啦！\","
+                 "\"sub\":\"%d %c %d = %d  真聪明 +1 颗金星\",\"stars\":%d,\"streak\":%d}\n",
+                 ts, a, use_op, b, ans, l.stars, l.streak);
+        write_card_json(jbuf);
+
+        snprintf(out, out_sz,
+                 "太棒了！%d%c%d=%d 答对，已奖励1颗金星（累计%d颗金星，连续打卡%d天）。请大力夸奖团团！",
+                 a, use_op, b, ans, l.stars, l.streak);
+        PLOG_I("STUDY", "math correct -> %d%c%d=%d, stars=%d", a, use_op, b, ans, l.stars);
+        return 0;
+    }
+
+    int show_hint = (hint != 0) || (action && strcmp(action, "hint") == 0);
+    char jbuf[512];
+    snprintf(jbuf, sizeof(jbuf),
+             "{\"mode\":\"math\",\"ts\":%ld,\"a\":%d,\"b\":%d,\"op\":\"%c\","
+             "\"ans\":%d,\"hint\":%d,\"stars\":%d,\"streak\":%d}\n",
+             ts, a, b, use_op, ans, show_hint ? 1 : 0, l.stars, l.streak);
+    write_card_json(jbuf);
+
+    if (use_op == '+' && a < 10 && a + b > 10 && show_hint) {
+        int borrow = 10 - a;
+        int left = b - borrow;
+        snprintf(out, out_sz,
+                 "已在屏幕展示 %d+%d 凑十法动画提示：从%d里借%d个给%d凑成10，外面还剩%d个。请温柔引导团团说出 10+%d 等于几！",
+                 a, b, b, borrow, a, left, left);
+    } else if (show_hint) {
+        snprintf(out, out_sz,
+                 "已在屏幕高亮展示 %d%c%d 的彩色圆点提示，请引导团团数一数圆点得出答案。",
+                 a, use_op, b);
+    } else {
+        snprintf(out, out_sz,
+                 "已在屏幕展示数学十格阵卡片：%d %c %d = ?（配有%d个蓝点和%d个橙点）。请温柔出题让团团看屏幕算一算！",
+                 a, use_op, b, a, b);
+    }
+    PLOG_I("STUDY", "math %s -> %d%c%d (hint=%d)", action ? action : "show", a, use_op, b, show_hint);
+    return 0;
+}
