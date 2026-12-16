@@ -27,6 +27,7 @@
 #include "platform_power.h"
 #include "use_limit.h"
 #include "display_ctrl.h"
+#include "study_module.h"
 #include "reverse/applib_api.h"   /* get_config/set_config/sync_config (libapconfig) */
 
 /* 动态加载符号的宏，加载失败时输出警告日志 */
@@ -617,6 +618,34 @@ static int exec_tool(mcp_handler_t *mcp, const char *name, const char *args_json
         return 0;
     }
 
+    /* 小学必学汉字学习 + 本地精准账本 (self.study.hanzi) */
+    if (strcmp(name, "self.study.hanzi") == 0)
+    {
+        char action[32] = {0};
+        char ch[32] = {0};
+        char pinyin[64] = {0};
+        char words[128] = {0};
+        char hint[192] = {0};
+        find_string(args_json, args_len, "action", action, sizeof(action));
+        find_string(args_json, args_len, "char", ch, sizeof(ch));
+        find_string(args_json, args_len, "pinyin", pinyin, sizeof(pinyin));
+        find_string(args_json, args_len, "words", words, sizeof(words));
+        find_string(args_json, args_len, "hint", hint, sizeof(hint));
+        int quiz = (int)find_int(args_json, args_len, "quiz", 0);
+        return study_hanzi_exec(action, ch, pinyin, words, hint, quiz, result, result_size);
+    }
+
+    /* 每日刷牙待办 + 可视化倒计时 (self.habit.brush) */
+    if (strcmp(name, "self.habit.brush") == 0)
+    {
+        char action[32] = {0};
+        char slot[16] = {0};
+        find_string(args_json, args_len, "action", action, sizeof(action));
+        find_string(args_json, args_len, "slot", slot, sizeof(slot));
+        int seconds = (int)find_int(args_json, args_len, "seconds", 120);
+        return study_brush_exec(action, slot, seconds, result, result_size);
+    }
+
     /* 设备端本地闹钟 (/var/upgrade/alarms.conf: HH:MM|repeat|label) */
     if (strcmp(name, "self.alarm.set") == 0)
     {
@@ -923,6 +952,8 @@ void mcp_handler_process_message(mcp_handler_t *mcp, const char *json, size_t le
                                  "\"result\":{\"tools\":["
                                  "{\"name\":\"self.music.play_song\",\"description\":\"Play a song or children's song directly on device speaker. ALWAYS call this when user wants to listen to music/songs/儿歌 (放歌/听歌/想听/放儿歌/播放音乐/唱首歌).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"song\":{\"type\":\"string\",\"description\":\"Song name, e.g. 小星星, 两只老虎\"}},\"required\":[\"song\"]}},"
                                  "{\"name\":\"self.music.stop\",\"description\":\"Stop currently playing music. 停止播放音乐/别唱了/暂停\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+                                 "{\"name\":\"self.study.hanzi\",\"description\":\"Primary school Hanzi learning card & local progress ledger on screen. 学汉字/认字/考汉字/识字卡/查学习进度/学完了/记住了\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"next (pick next/review char and show on screen), show (display specific char), master (mark char mastered +1 star), review (add to review list), status (check ledger & daily todos), close (return to clock)\"},\"char\":{\"type\":\"string\",\"description\":\"Single Chinese character, e.g. 火\"},\"pinyin\":{\"type\":\"string\",\"description\":\"Optional pinyin with tone\"},\"words\":{\"type\":\"string\",\"description\":\"Optional example words\"},\"hint\":{\"type\":\"string\",\"description\":\"Optional fun memory hint\"},\"quiz\":{\"type\":\"integer\",\"description\":\"1=hide pinyin for quiz, 0=normal\"}},\"required\":[\"action\"]}},"
+                                 "{\"name\":\"self.habit.brush\",\"description\":\"Daily tooth-brushing todo & visual 2-minute countdown timer on screen. 刷牙/开始刷牙/刷牙倒计时/刷完牙了/打卡刷牙\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"start (visual timer), done (mark today's AM/PM brushing complete +1 star), stop (cancel timer)\"},\"slot\":{\"type\":\"string\",\"description\":\"Optional am or pm\"},\"seconds\":{\"type\":\"integer\",\"description\":\"Timer seconds, default 120\"}},\"required\":[\"action\"]}},"
                                  "{\"name\":\"self.alarm.set\",\"description\":\"Set a local alarm or countdown timer on device. 定闹钟/设闹钟/几分钟后提醒\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hour\":{\"type\":\"integer\",\"description\":\"Hour 0-23\"},\"minute\":{\"type\":\"integer\",\"description\":\"Minute 0-59\"},\"delay_minutes\":{\"type\":\"integer\",\"description\":\"Optional countdown minutes from now\"},\"repeat\":{\"type\":\"string\",\"description\":\"once, daily, or workday\"},\"label\":{\"type\":\"string\",\"description\":\"Short label, e.g. 起床, 刷牙\"}}}},"
                                  "{\"name\":\"self.alarm.manage\",\"description\":\"List, cancel, or clear local alarms. 查闹钟/取消闹钟/删除所有闹钟\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"list, cancel, or clear\"},\"hour\":{\"type\":\"integer\"},\"minute\":{\"type\":\"integer\"}},\"required\":[\"action\"]}},"
                                  "{\"name\":\"self.audio_speaker.volume_up\",\"description\":\"Increase volume. 大点声/调大音量\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"

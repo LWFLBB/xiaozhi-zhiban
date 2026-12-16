@@ -1,0 +1,626 @@
+/**
+ * @file study_module.c
+ * @brief 小学必学汉字学习 + 本地精准账本 + 每日刷牙待办模块
+ *
+ * 本地账本: /var/upgrade/study_ledger.conf (断电持久化)
+ * 屏幕联动: /tmp/study_card.json (由 zhiban_clock / launcher 实时渲染)
+ */
+
+#include "study_module.h"
+#include "plog.h"
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#define LEDGER_PATH "/var/upgrade/study_ledger.conf"
+#define LEDGER_TMP  "/var/upgrade/study_ledger.conf.tmp"
+#define CARD_PATH   "/tmp/study_card.json"
+#define CARD_TMP    "/tmp/study_card.json.tmp"
+
+typedef struct {
+    const char *ch;
+    const char *pinyin;
+    const char *words;
+    const char *hint;
+} HanziItem;
+
+/* 精选 120 个部编版小学一年级高频必学核心汉字（由浅入深） */
+static const HanziItem g_hanzi_bank[] = {
+    /* 第一组：天地人与数字 */
+    {"天", "tiān", "蓝天 · 白天 · 天气", "大字头顶一横，像高高的天空"},
+    {"地", "dì",   "大地 · 地上 · 草地", "左边是土，脚下踩着的大地"},
+    {"人", "rén",  "大人 · 人们 · 好人", "一撇一捺，像人迈开双腿站立"},
+    {"你", "nǐ",   "你好 · 你们 · 你的", "单人旁，指着对面的好朋友"},
+    {"我", "wǒ",   "我们 · 我的 · 自我", "说自己时就用我字"},
+    {"他", "tā",   "他们 · 他的 · 其他", "单人旁加也，指旁边的他"},
+    {"一", "yī",   "一个 · 第一 · 一起", "平平的一横，最简单的数字"},
+    {"二", "èr",   "二月 · 第二 · 一二", "上短下长两横，就是数字二"},
+    {"三", "sān",  "三个 · 三月 · 三天", "三道横线排整齐，中间最短"},
+    {"四", "sì",   "四个 · 四季 · 四方", "方方正正像窗户，里面藏着儿"},
+    {"五", "wǔ",   "五个 · 五星 · 五月", "数字五，一只手有五根手指"},
+    {"六", "liù",  "六个 · 六一 · 六月", "点横下面两点，像小人张开腿"},
+    {"七", "qī",   "七个 · 七天 · 七彩", "一横配竖弯钩，像弯弯的滑梯"},
+    {"八", "bā",   "八个 · 八月 · 八方", "一撇一捺分开站，像小胡子"},
+    {"九", "jiǔ",  "九个 · 九月 · 九天", "一撇配横折弯钩，差一就到十"},
+    {"十", "shí",  "十个 · 十月 · 十分", "一横一竖交叉，像十字路口"},
+
+    /* 第二组：身体与自然象形 */
+    {"口", "kǒu",  "口水 · 门口 · 开口", "方方正正像张开的小嘴巴"},
+    {"耳", "ěr",   "耳朵 · 木耳 · 左耳", "听声音的小耳朵，横画排排站"},
+    {"目", "mù",   "目光 · 题目 · 耳目", "竖起来的眼睛，里面两横是眼珠"},
+    {"手", "shǒu", "小手 · 洗手 · 拍手", "拍拍小手，中间弯钩像手腕"},
+    {"足", "zú",   "足球 · 手足 · 满足", "上面的口像膝盖，下面像大脚丫"},
+    {"日", "rì",   "太阳 · 生日 · 今日", "圆圆的太阳，中间一横在发光"},
+    {"月", "yuè",  "月亮 · 月饼 · 一月", "弯弯的月牙，挂在夜空里"},
+    {"水", "shuǐ", "喝水 · 水果 · 河水", "中间一条小溪，两边溅起水花"},
+    {"火", "huǒ",  "大火 · 火车 · 烟火", "像一团向上跳动燃烧的火苗"},
+    {"山", "shān", "大山 · 上山 · 山坡", "三座高高低低的山峰连在一起"},
+    {"石", "shí",  "石头 · 宝石 · 石桥", "山崖下面落着一块圆石头"},
+    {"田", "tián", "田地 · 种田 · 农田", "方方正正的农田，分成四小块"},
+    {"禾", "hé",   "禾苗 · 稻禾 · 锄禾", "木字头顶一撇，像低头的稻穗"},
+    {"云", "yún",  "白云 · 乌云 · 云朵", "天上飘着软绵绵的小白云"},
+    {"雨", "yǔ",   "下雨 · 雨伞 · 大雨", "窗外滴滴答答落下的四滴雨点"},
+    {"风", "fēng", "大风 · 春风 · 风筝", "大风呼呼吹，风筝飞上天"},
+    {"花", "huā",  "花朵 · 红花 · 开花", "草字头，草丛里开出漂亮花朵"},
+    {"鸟", "niǎo", "小鸟 · 飞鸟 · 鸟窝", "一点像鸟眼睛，长尾巴在下面"},
+    {"虫", "chóng","小虫 · 毛毛虫 · 萤火虫", "像一条扭来扭去的小青虫"},
+
+    /* 第三组：方位、反义与家庭 */
+    {"上", "shàng","上下 · 上学 · 早上", "一竖站在横线上，指向高处"},
+    {"下", "xià",  "下面 · 下雨 · 坐下", "一横在顶上，一点落在下面"},
+    {"大", "dà",   "大人 · 大小 · 大象", "人字张开双臂，表示很大很大"},
+    {"小", "xiǎo", "小孩 · 大小 · 小猫", "竖钩两边小点点，乖巧又迷你"},
+    {"多", "duō",  "多少 · 很多 · 多谢", "两个夕叠在一起，越来越多"},
+    {"少", "shǎo", "多少 · 很少 · 少年", "小字下面加一撇，变少了一点"},
+    {"左", "zuǒ",  "左边 · 左手 · 左右", "左下面是个工字，左手帮帮忙"},
+    {"右", "yòu",  "右边 · 右手 · 左右", "右下面是个口字，右手拿勺吃饭"},
+    {"前", "qián", "前面 · 以前 · 往前", "走在最前面，勇敢向前冲"},
+    {"后", "hòu",  "后面 · 以后 · 后来", "排在后面，一步一步跟上来"},
+    {"爸", "bà",   "爸爸 · 老爸 · 爸妈", "父字头下面巴，最爱我的爸爸"},
+    {"妈", "mā",   "妈妈 · 姑妈 · 爸妈", "女字旁加马，温柔亲切的妈妈"},
+    {"爷", "yé",   "爷爷 · 老爷 · 爷孙", "父字头下面节，笑眯眯的爷爷"},
+    {"奶", "nǎi",  "奶奶 · 牛奶 · 酸奶", "女字旁加乃，慈祥的奶奶和牛奶"},
+    {"哥", "gē",   "哥哥 · 大哥 · 表哥", "两个可叠在一起，高高的哥哥"},
+    {"姐", "jiě",  "姐姐 · 大姐 · 姐妹", "女字旁加且，爱照顾人的姐姐"},
+    {"弟", "dì",   "弟弟 · 兄弟 · 表弟", "乖巧可爱的小弟弟"},
+    {"妹", "mèi",  "妹妹 · 姐妹 · 表妹", "女字旁加未，甜美的小妹妹"},
+
+    /* 第四组：四季、自然与颜色 */
+    {"春", "chūn", "春天 · 春风 · 春节", "三人看日出，暖暖的春天来啦"},
+    {"夏", "xià",  "夏天 · 夏季 · 夏日", "太阳火辣辣，吃西瓜的夏天"},
+    {"秋", "qiū",  "秋天 · 秋风 · 中秋", "禾苗遇上火，稻谷金黄的秋天"},
+    {"冬", "dōng", "冬天 · 冬瓜 · 过冬", "下面两点像冰块，下雪的冬天"},
+    {"雪", "xuě",  "下雪 · 雪人 · 白雪", "雨字头，冬天飘落的洁白雪花"},
+    {"草", "cǎo",  "小草 · 草地 · 青草", "草字头下面早，春天早早发芽"},
+    {"木", "mù",   "木头 · 树木 · 积木", "像一棵笔直大树，枝叶加树根"},
+    {"林", "lín",  "树林 · 森林 · 竹林", "两个木并排站，变成小树林"},
+    {"森", "sēn",  "森林 · 阴森 · 森严", "三个木挤一起，茂密的大森林"},
+    {"土", "tǔ",   "土地 · 泥土 · 土豆", "两横一竖像地里冒出的小土堆"},
+    {"红", "hóng", "红色 · 红花 · 西红柿", "绞丝旁加工，鲜艳的大红色"},
+    {"黄", "huáng","黄色 · 黄瓜 · 金黄", "像香蕉和向日葵一样的金黄色"},
+    {"蓝", "lán",  "蓝色 · 蓝天 · 蓝莓", "草字头，像大海和天空的蓝色"},
+    {"绿", "lǜ",   "绿色 · 绿叶 · 绿草", "绞丝旁，像嫩叶和小草的绿色"},
+    {"白", "bái",  "白云 · 白色 · 白天", "日字头顶加一撇，洁白又明亮"},
+    {"黑", "hēi",  "黑色 · 黑夜 · 黑板", "下面四点像烟熏，深深的黑色"},
+
+    /* 第五组：常见动物与水果食物 */
+    {"猫", "māo",  "小猫 · 熊猫 · 猫咪", "反犬旁，喵喵叫的爱捉老鼠小猫"},
+    {"狗", "gǒu",  "小狗 · 热狗 · 狗狗", "反犬旁加句，汪汪叫的忠诚小狗"},
+    {"牛", "niú",  "小牛 · 牛奶 · 水牛", "头顶弯弯牛角，爱吃青草产牛奶"},
+    {"羊", "yáng", "小羊 · 山羊 · 羊毛", "头顶两只羊角，咩咩叫的小白羊"},
+    {"马", "mǎ",   "小马 · 马车 · 斑马", "哒哒哒奔跑的骏马，背上能骑人"},
+    {"鱼", "yú",   "小鱼 · 金鱼 · 钓鱼", "田字像鱼鳞，水里游来游去"},
+    {"鸡", "jī",   "小鸡 · 鸡蛋 · 公鸡", "又加鸟，喔喔叫早起的大公鸡"},
+    {"鸭", "yā",   "小鸭 · 鸭子 · 烤鸭", "甲加鸟，嘎嘎叫会游泳的小鸭子"},
+    {"兔", "tù",   "兔子 · 小白兔 · 玉兔", "长耳朵短尾巴，最后一点是小尾巴"},
+    {"果", "guǒ",  "水果 · 苹果 · 果汁", "树上结出圆圆甜甜的大果子"},
+    {"瓜", "guā",  "西瓜 · 南瓜 · 黄瓜", "藤蔓上挂着圆滚滚的大西瓜"},
+    {"米", "mǐ",   "大米 · 米饭 · 玉米", "白白香香的小米粒，营养又好吃"},
+    {"饭", "fàn",  "吃饭 · 米饭 · 晚饭", "食字旁加反，香喷喷的大米饭"},
+    {"菜", "cài",  "青菜 · 蔬菜 · 炒菜", "草字头加采，多吃青菜长高高"},
+    {"蛋", "dàn",  "鸡蛋 · 蛋糕 · 鹅蛋", "圆圆营养的鸡蛋，还有生日蛋糕"},
+    {"糖", "táng", "糖果 · 白糖 · 棒棒糖", "米字旁，甜甜的糖果吃完要刷牙"},
+
+    /* 第六组：日常动作与校园生活 */
+    {"看", "kàn",  "看见 · 看书 · 好看", "手搭在眼睛上，向远处仔细看"},
+    {"听", "tīng", "听话 · 听歌 · 动听", "口字旁加斤，竖起耳朵认真听"},
+    {"说", "shuō", "说话 · 听说 · 说明", "言字旁，张开嘴巴清楚地说话"},
+    {"读", "dú",   "读书 · 朗读 · 阅读", "言字旁加卖，大声朗读好故事"},
+    {"写", "xiě",  "写字 · 听写 · 作业", "宝盖头下面与，拿起铅笔认真写"},
+    {"画", "huà",  "画画 · 图画 · 画家", "田字装在画框里，画幅漂亮画"},
+    {"唱", "chàng","唱歌 · 合唱 · 演唱", "口字旁加昌，开开心心大声唱"},
+    {"跳", "tiào", "跳高 · 跳绳 · 跳舞", "足字旁，抬起小脚丫蹦蹦跳跳"},
+    {"跑", "pǎo",  "跑步 · 快跑 · 赛跑", "足字旁加包，迈开步子向前跑"},
+    {"走", "zǒu",  "走路 · 走开 · 行走", "土字下面迈步子，稳稳当当走"},
+    {"坐", "zuò",  "坐下 · 请坐 · 坐车", "两个人坐在土堆上休息"},
+    {"立", "lì",   "起立 · 站立 · 立刻", "像一个人稳稳站在平地上"},
+    {"吃", "chī",  "吃饭 · 好吃 · 吃瓜", "口字旁加乞，大口吃饭身体棒"},
+    {"喝", "hē",   "喝水 · 喝奶 · 好喝", "口字旁加曷，口渴了要多喝水"},
+    {"睡", "shuì", "睡觉 · 午睡 · 睡衣", "目字旁加垂，眼皮垂下来睡觉啦"},
+    {"刷", "shuā", "刷牙 · 牙刷 · 粉刷", "早晚认真刷刷牙，赶走小虫子"},
+    {"牙", "yá",   "刷牙 · 牙齿 · 月牙", "洁白整齐的小牙齿，咬东西真棒"},
+    {"洗", "xǐ",   "洗手 · 洗脸 · 洗澡", "三点水加先，饭前便后先洗手"},
+    {"书", "shū",  "看书 · 书包 · 图书", "打开一本本有趣的故事书"},
+    {"本", "běn",  "本子 · 书本 · 课本", "木字底下加一横，是树根也是书本"},
+    {"笔", "bǐ",   "铅笔 · 画笔 · 毛笔", "竹字头下面毛，古人用竹毛做笔"},
+    {"学", "xué",  "学习 · 上学 · 同学", "戴着小帽子认真学习的小朋友"},
+    {"生", "shēng","学生 · 生日 · 生长", "小草破土而出，生机勃勃长大"},
+    {"好", "hǎo",  "你好 · 好人 · 好看", "女字加子，妈妈抱着宝宝真好"},
+    {"爱", "ài",   "爱心 · 喜爱 · 可爱", "爪字头护着友，满满的爱心"},
+    {"笑", "xiào", "笑脸 · 开心笑 · 微笑", "竹字头下面夭，弯弯眉眼笑哈哈"},
+    {"开", "kāi",  "开心 · 开门 · 开花", "双手推开门闩，每天都要开心"},
+    {"心", "xīn",  "开心 · 爱心 · 小心", "弯钩配三点，扑通扑通跳的小心脏"},
+    {"家", "jiā",  "回家 · 大家 · 家庭", "宝盖头下面豕，温暖幸福的家"},
+    {"门", "mén",  "开门 · 门口 · 大门", "两扇左右打开的门板"},
+    {"灯", "dēng", "台灯 · 灯光 · 红灯", "火字旁加丁，夜晚照亮房间的小灯"},
+    {"车", "chē",  "汽车 · 火车 · 自行车", "两横一竖像车轮和车轴，滴答开"},
+    {"船", "chuán","小船 · 轮船 · 帆船", "舟字旁，摇摇晃晃漂在水面上"},
+    {"星", "xīng", "星星 · 五星 · 星空", "日字下面生，夜空一闪一闪亮晶晶"}
+};
+
+#define HANZI_BANK_COUNT ((int)(sizeof(g_hanzi_bank) / sizeof(g_hanzi_bank[0])))
+
+typedef struct {
+    int stars;
+    int streak;
+    char last_date[16];     /* YYYY-MM-DD */
+    int brush_am;
+    int brush_pm;
+    int hanzi_today;
+    char mastered[2048];    /* 逗号分隔已掌握汉字 */
+    char review[512];       /* 逗号分隔待复习汉字 */
+} StudyLedger;
+
+static void get_bj_now(struct tm *out_tm)
+{
+    time_t now = time(NULL);
+    /* 读取 launcher 同步的北京时间偏移（若有） */
+    FILE *tf = fopen("/tmp/bj_time_offset", "r");
+    if (tf) {
+        long off = 0;
+        if (fscanf(tf, "%ld", &off) == 1) {
+            time_t bj = now + off;
+            gmtime_r(&bj, out_tm);
+            fclose(tf);
+            return;
+        }
+        fclose(tf);
+    }
+    localtime_r(&now, out_tm);
+}
+
+static void get_today_str(char *buf, size_t sz)
+{
+    struct tm tmv;
+    get_bj_now(&tmv);
+    snprintf(buf, sz, "%04d-%02d-%02d", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
+}
+
+static void get_yesterday_str(char *buf, size_t sz)
+{
+    time_t now = time(NULL);
+    FILE *tf = fopen("/tmp/bj_time_offset", "r");
+    if (tf) {
+        long off = 0;
+        if (fscanf(tf, "%ld", &off) == 1) {
+            time_t bj = now + off - 86400;
+            struct tm tmv;
+            gmtime_r(&bj, &tmv);
+            snprintf(buf, sz, "%04d-%02d-%02d", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
+            fclose(tf);
+            return;
+        }
+        fclose(tf);
+    }
+    time_t yest = now - 86400;
+    struct tm tmv;
+    localtime_r(&yest, &tmv);
+    snprintf(buf, sz, "%04d-%02d-%02d", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
+}
+
+static bool csv_contains(const char *csv, const char *token)
+{
+    if (!csv || !csv[0] || !token || !token[0]) return false;
+    size_t tlen = strlen(token);
+    const char *p = csv;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t clen = comma ? (size_t)(comma - p) : strlen(p);
+        if (clen == tlen && memcmp(p, token, tlen) == 0) return true;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return false;
+}
+
+static int csv_count(const char *csv)
+{
+    if (!csv || !csv[0]) return 0;
+    int c = 0;
+    const char *p = csv;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t clen = comma ? (size_t)(comma - p) : strlen(p);
+        if (clen > 0) c++;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return c;
+}
+
+static void csv_add(char *csv, size_t sz, const char *token)
+{
+    if (!token || !token[0] || csv_contains(csv, token)) return;
+    size_t cur = strlen(csv);
+    size_t tlen = strlen(token);
+    if (cur + tlen + 2 >= sz) return;
+    if (cur > 0) {
+        csv[cur++] = ',';
+    }
+    memcpy(csv + cur, token, tlen);
+    csv[cur + tlen] = '\0';
+}
+
+static void csv_remove(char *csv, const char *token)
+{
+    if (!csv || !csv[0] || !token || !token[0]) return;
+    char tmp[2048] = {0};
+    size_t tlen = strlen(token);
+    const char *p = csv;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t clen = comma ? (size_t)(comma - p) : strlen(p);
+        if (clen > 0 && !(clen == tlen && memcmp(p, token, tlen) == 0)) {
+            if (tmp[0]) strncat(tmp, ",", sizeof(tmp) - strlen(tmp) - 1);
+            size_t cur = strlen(tmp);
+            if (cur + clen < sizeof(tmp) - 1) {
+                memcpy(tmp + cur, p, clen);
+                tmp[cur + clen] = '\0';
+            }
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+    snprintf(csv, 512, "%s", tmp);
+}
+
+static bool csv_first(const char *csv, char *out, size_t out_sz)
+{
+    if (!csv || !csv[0]) return false;
+    const char *comma = strchr(csv, ',');
+    size_t clen = comma ? (size_t)(comma - csv) : strlen(csv);
+    if (clen == 0) return false;
+    if (clen >= out_sz) clen = out_sz - 1;
+    memcpy(out, csv, clen);
+    out[clen] = '\0';
+    return true;
+}
+
+static void ledger_load(StudyLedger *l)
+{
+    memset(l, 0, sizeof(*l));
+    FILE *f = fopen(LEDGER_PATH, "r");
+    if (f) {
+        char line[2300];
+        while (fgets(line, sizeof(line), f)) {
+            char *nl = strpbrk(line, "\r\n");
+            if (nl) *nl = '\0';
+            if (strncmp(line, "stars=", 6) == 0) l->stars = atoi(line + 6);
+            else if (strncmp(line, "streak=", 7) == 0) l->streak = atoi(line + 7);
+            else if (strncmp(line, "last_date=", 10) == 0) snprintf(l->last_date, sizeof(l->last_date), "%s", line + 10);
+            else if (strncmp(line, "brush_am=", 9) == 0) l->brush_am = atoi(line + 9);
+            else if (strncmp(line, "brush_pm=", 9) == 0) l->brush_pm = atoi(line + 9);
+            else if (strncmp(line, "hanzi_today=", 12) == 0) l->hanzi_today = atoi(line + 12);
+            else if (strncmp(line, "mastered=", 9) == 0) snprintf(l->mastered, sizeof(l->mastered), "%s", line + 9);
+            else if (strncmp(line, "review=", 7) == 0) snprintf(l->review, sizeof(l->review), "%s", line + 7);
+        }
+        fclose(f);
+    }
+
+    /* 跨天自动重置今日待办计数 */
+    char today[16];
+    get_today_str(today, sizeof(today));
+    if (l->last_date[0] && strcmp(l->last_date, today) != 0) {
+        l->brush_am = 0;
+        l->brush_pm = 0;
+        l->hanzi_today = 0;
+    }
+}
+
+static void ledger_touch_checkin(StudyLedger *l)
+{
+    char today[16], yest[16];
+    get_today_str(today, sizeof(today));
+    get_yesterday_str(yest, sizeof(yest));
+
+    if (strcmp(l->last_date, today) != 0) {
+        if (strcmp(l->last_date, yest) == 0) {
+            l->streak++;
+        } else {
+            l->streak = 1;
+        }
+        snprintf(l->last_date, sizeof(l->last_date), "%s", today);
+    } else if (l->streak <= 0) {
+        l->streak = 1;
+    }
+}
+
+static void ledger_save(const StudyLedger *l)
+{
+    FILE *f = fopen(LEDGER_TMP, "w");
+    if (!f) return;
+    fprintf(f, "stars=%d\n", l->stars);
+    fprintf(f, "streak=%d\n", l->streak);
+    fprintf(f, "last_date=%s\n", l->last_date);
+    fprintf(f, "brush_am=%d\n", l->brush_am);
+    fprintf(f, "brush_pm=%d\n", l->brush_pm);
+    fprintf(f, "hanzi_today=%d\n", l->hanzi_today);
+    fprintf(f, "mastered=%s\n", l->mastered);
+    fprintf(f, "review=%s\n", l->review);
+    fflush(f);
+    fclose(f);
+    rename(LEDGER_TMP, LEDGER_PATH);
+}
+
+static const HanziItem *find_in_bank(const char *ch)
+{
+    if (!ch || !ch[0]) return NULL;
+    for (int i = 0; i < HANZI_BANK_COUNT; i++) {
+        if (strcmp(g_hanzi_bank[i].ch, ch) == 0) {
+            return &g_hanzi_bank[i];
+        }
+    }
+    return NULL;
+}
+
+static void json_escape(const char *src, char *dst, size_t dst_sz)
+{
+    size_t j = 0;
+    if (!src) { dst[0] = '\0'; return; }
+    for (size_t i = 0; src[i] && j + 2 < dst_sz; i++) {
+        char c = src[i];
+        if (c == '"' || c == '\\') {
+            dst[j++] = '\\';
+            dst[j++] = c;
+        } else if (c == '\n' || c == '\r' || c == '\t') {
+            dst[j++] = ' ';
+        } else {
+            dst[j++] = c;
+        }
+    }
+    dst[j] = '\0';
+}
+
+static void write_card_json(const char *json_str)
+{
+    FILE *f = fopen(CARD_TMP, "w");
+    if (!f) return;
+    fputs(json_str, f);
+    fclose(f);
+    rename(CARD_TMP, CARD_PATH);
+}
+
+int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
+                     const char *words, const char *hint, int quiz,
+                     char *out, size_t out_sz)
+{
+    StudyLedger l;
+    ledger_load(&l);
+    long ts = (long)time(NULL);
+    int mastered_cnt = csv_count(l.mastered);
+
+    if (!action || !action[0] || strcmp(action, "next") == 0) {
+        const HanziItem *pick = NULL;
+        bool is_review = false;
+        char rev_ch[16] = {0};
+
+        /* 1. 优先复习待巩固汉字 */
+        if (csv_first(l.review, rev_ch, sizeof(rev_ch))) {
+            pick = find_in_bank(rev_ch);
+            is_review = true;
+        }
+        /* 2. 否则按小学一年级字库顺序挑下一个未掌握的字 */
+        if (!pick) {
+            for (int i = 0; i < HANZI_BANK_COUNT; i++) {
+                if (!csv_contains(l.mastered, g_hanzi_bank[i].ch)) {
+                    pick = &g_hanzi_bank[i];
+                    break;
+                }
+            }
+        }
+        /* 3. 如果 120 字全部掌握，随机挑一个复习 */
+        if (!pick) {
+            pick = &g_hanzi_bank[ts % HANZI_BANK_COUNT];
+            is_review = true;
+        }
+
+        char jbuf[1024];
+        char e_ch[32], e_py[64], e_wd[160], e_ht[256];
+        json_escape(pick->ch, e_ch, sizeof(e_ch));
+        json_escape(pick->pinyin, e_py, sizeof(e_py));
+        json_escape(pick->words, e_wd, sizeof(e_wd));
+        json_escape(pick->hint, e_ht, sizeof(e_ht));
+        snprintf(jbuf, sizeof(jbuf),
+                 "{\"mode\":\"hanzi\",\"ts\":%ld,\"char\":\"%s\",\"pinyin\":\"%s\","
+                 "\"words\":\"%s\",\"hint\":\"%s\",\"quiz\":%d,\"stars\":%d,"
+                 "\"mastered\":%d,\"total\":%d,\"streak\":%d}\n",
+                 ts, e_ch, e_py, e_wd, e_ht, quiz ? 1 : 0, l.stars,
+                 mastered_cnt, HANZI_BANK_COUNT, l.streak);
+        write_card_json(jbuf);
+
+        snprintf(out, out_sz,
+                 "已在屏幕米字格展示%s汉字「%s」(拼音:%s, 组词:%s, 字理:%s)。"
+                 "当前已掌握%d/%d字, 金星%d颗。请用生动有趣的话教团团认这个字并引导跟读或造句。",
+                 is_review ? "复习" : "新", pick->ch, pick->pinyin,
+                 pick->words, pick->hint, mastered_cnt, HANZI_BANK_COUNT, l.stars);
+        PLOG_I("STUDY", "hanzi next -> %s (quiz=%d)", pick->ch, quiz);
+        return 0;
+    }
+
+    if (strcmp(action, "show") == 0) {
+        if (!ch || !ch[0]) {
+            snprintf(out, out_sz, "missing char parameter");
+            return -1;
+        }
+        const HanziItem *item = find_in_bank(ch);
+        const char *use_py = (pinyin && pinyin[0]) ? pinyin : (item ? item->pinyin : "");
+        const char *use_wd = (words && words[0]) ? words : (item ? item->words : "");
+        const char *use_ht = (hint && hint[0]) ? hint : (item ? item->hint : "跟着汤圆一起大声读出来");
+
+        char jbuf[1024];
+        char e_ch[32], e_py[64], e_wd[160], e_ht[256];
+        json_escape(ch, e_ch, sizeof(e_ch));
+        json_escape(use_py, e_py, sizeof(e_py));
+        json_escape(use_wd, e_wd, sizeof(e_wd));
+        json_escape(use_ht, e_ht, sizeof(e_ht));
+        snprintf(jbuf, sizeof(jbuf),
+                 "{\"mode\":\"hanzi\",\"ts\":%ld,\"char\":\"%s\",\"pinyin\":\"%s\","
+                 "\"words\":\"%s\",\"hint\":\"%s\",\"quiz\":%d,\"stars\":%d,"
+                 "\"mastered\":%d,\"total\":%d,\"streak\":%d}\n",
+                 ts, e_ch, e_py, e_wd, e_ht, quiz ? 1 : 0, l.stars,
+                 mastered_cnt, HANZI_BANK_COUNT, l.streak);
+        write_card_json(jbuf);
+
+        if (quiz) {
+            snprintf(out, out_sz,
+                     "已在屏幕出考题「%s」（已隐藏拼音）。请让团团看屏幕大声读出这个字！",
+                     ch);
+        } else {
+            snprintf(out, out_sz,
+                     "已在屏幕米字格展示「%s」(拼音:%s, 组词:%s)。请温柔讲解给团团听。",
+                     ch, use_py, use_wd);
+        }
+        PLOG_I("STUDY", "hanzi show -> %s (quiz=%d)", ch, quiz);
+        return 0;
+    }
+
+    if (strcmp(action, "master") == 0) {
+        if (!ch || !ch[0]) {
+            snprintf(out, out_sz, "missing char to master");
+            return -1;
+        }
+        bool newly = !csv_contains(l.mastered, ch);
+        csv_add(l.mastered, sizeof(l.mastered), ch);
+        csv_remove(l.review, ch);
+        l.stars++;
+        l.hanzi_today++;
+        ledger_touch_checkin(&l);
+        ledger_save(&l);
+        mastered_cnt = csv_count(l.mastered);
+
+        char jbuf[512];
+        char e_ch[32];
+        json_escape(ch, e_ch, sizeof(e_ch));
+        snprintf(jbuf, sizeof(jbuf),
+                 "{\"mode\":\"reward\",\"ts\":%ld,\"title\":\"太棒啦！\","
+                 "\"sub\":\"掌握「%s」字  +1 颗金星\",\"stars\":%d,\"streak\":%d}\n",
+                 ts, e_ch, l.stars, l.streak);
+        write_card_json(jbuf);
+
+        snprintf(out, out_sz,
+                 "已记录%s掌握「%s」字！奖励1颗金星，累计%d颗金星，已掌握%d/%d字，连续打卡%d天。请大力夸奖团团！",
+                 newly ? "新" : "巩固", ch, l.stars, mastered_cnt, HANZI_BANK_COUNT, l.streak);
+        PLOG_I("STUDY", "hanzi master -> %s, stars=%d, mastered=%d", ch, l.stars, mastered_cnt);
+        return 0;
+    }
+
+    if (strcmp(action, "review") == 0) {
+        if (ch && ch[0]) {
+            csv_add(l.review, sizeof(l.review), ch);
+            ledger_save(&l);
+        }
+        snprintf(out, out_sz,
+                 "已将「%s」加入待复习本，下次识字优先复习。请温柔鼓励团团没关系，多看两遍就会啦。",
+                 (ch && ch[0]) ? ch : "这个字");
+        return 0;
+    }
+
+    if (strcmp(action, "status") == 0) {
+        snprintf(out, out_sz,
+                 "学习账本：已掌握%d/%d个小学必学汉字，累计%d颗金星，连续打卡%d天。"
+                 "今日待办：早上刷牙(%s)、晚上刷牙(%s)、今日识字(%d个)。待复习：%s。",
+                 mastered_cnt, HANZI_BANK_COUNT, l.stars, l.streak,
+                 l.brush_am ? "已完成" : "未完成",
+                 l.brush_pm ? "已完成" : "未完成",
+                 l.hanzi_today,
+                 l.review[0] ? l.review : "无");
+        return 0;
+    }
+
+    if (strcmp(action, "close") == 0) {
+        write_card_json("{\"mode\":\"none\",\"ts\":0}\n");
+        snprintf(out, out_sz, "已关闭学习卡片，回到待机时钟。");
+        return 0;
+    }
+
+    snprintf(out, out_sz, "unknown study action: %s", action);
+    return -1;
+}
+
+int study_brush_exec(const char *action, const char *slot, int seconds,
+                     char *out, size_t out_sz)
+{
+    StudyLedger l;
+    ledger_load(&l);
+    long ts = (long)time(NULL);
+
+    /* 自动判断早晚刷牙时段（14点前算早刷牙，14点后算晚刷牙） */
+    char use_slot[8] = "am";
+    if (slot && (strcmp(slot, "am") == 0 || strcmp(slot, "pm") == 0)) {
+        snprintf(use_slot, sizeof(use_slot), "%s", slot);
+    } else {
+        struct tm tmv;
+        get_bj_now(&tmv);
+        snprintf(use_slot, sizeof(use_slot), "%s", tmv.tm_hour < 14 ? "am" : "pm");
+    }
+    const char *label = (strcmp(use_slot, "am") == 0) ? "早上刷牙" : "晚上刷牙";
+
+    if (!action || !action[0] || strcmp(action, "start") == 0) {
+        int dur = (seconds > 10 && seconds <= 600) ? seconds : 120;
+        char jbuf[512];
+        snprintf(jbuf, sizeof(jbuf),
+                 "{\"mode\":\"brush\",\"ts\":%ld,\"slot\":\"%s\",\"duration\":%d,\"label\":\"%s\",\"stars\":%d}\n",
+                 ts, use_slot, dur, label, l.stars);
+        write_card_json(jbuf);
+
+        snprintf(out, out_sz,
+                 "已在屏幕开启「%s」%d秒可视化刷牙倒计时！请开心地鼓励团团拿起牙刷，跟着屏幕一起认真刷牙。",
+                 label, dur);
+        PLOG_I("STUDY", "brush start -> slot=%s dur=%d", use_slot, dur);
+        return 0;
+    }
+
+    if (strcmp(action, "done") == 0) {
+        bool already = (strcmp(use_slot, "am") == 0) ? (l.brush_am != 0) : (l.brush_pm != 0);
+        if (strcmp(use_slot, "am") == 0) l.brush_am = 1;
+        else l.brush_pm = 1;
+        if (!already) l.stars++;
+        ledger_touch_checkin(&l);
+        ledger_save(&l);
+
+        char jbuf[512];
+        snprintf(jbuf, sizeof(jbuf),
+                 "{\"mode\":\"reward\",\"ts\":%ld,\"title\":\"刷牙完成！\","
+                 "\"sub\":\"%s打卡成功  +1 颗金星\",\"stars\":%d,\"streak\":%d}\n",
+                 ts, label, l.stars, l.streak);
+        write_card_json(jbuf);
+
+        snprintf(out, out_sz,
+                 "已记录今日%s完成！累计%d颗金星，连续打卡%d天。请夸夸团团牙齿刷得白白亮亮！",
+                 label, l.stars, l.streak);
+        PLOG_I("STUDY", "brush done -> slot=%s stars=%d", use_slot, l.stars);
+        return 0;
+    }
+
+    if (strcmp(action, "stop") == 0) {
+        write_card_json("{\"mode\":\"none\",\"ts\":0}\n");
+        snprintf(out, out_sz, "已停止刷牙倒计时。");
+        return 0;
+    }
+
+    snprintf(out, out_sz, "unknown brush action: %s", action);
+    return -1;
+}
