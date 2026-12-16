@@ -2492,6 +2492,143 @@ static int handle_upload(int client_fd, const char *content_type, int content_le
 
 /* ===== HTTP请求处理 ===== */
 
+/* ===== 家庭学习工作台 (/studio & /api/study/*) ===== */
+static const char *study_resolve_path(const char *query) {
+    if (!query) return NULL;
+    if (strstr(query, "name=ledger")) return "/var/upgrade/study_ledger.conf";
+    if (strstr(query, "name=hanzi"))  return "/mnt/udisk/custom_hanzi.txt";
+    if (strstr(query, "name=poems"))  return "/mnt/udisk/custom_poems.txt";
+    if (strstr(query, "name=alarms")) return "/var/upgrade/alarms.conf";
+    if (strstr(query, "name=wake"))   return "/var/upgrade/wake_word.conf";
+    return NULL;
+}
+
+static int handle_get_studio_html(int client_fd) {
+    FILE *f = fopen("/mnt/udisk/www/studio.html", "rb");
+    if (!f) {
+        const char *msg = "<!doctype html><meta charset=utf-8><h3>工作台页面未安装 (/mnt/udisk/www/studio.html)</h3>";
+        char hdr[256];
+        int hlen = snprintf(hdr, sizeof(hdr),
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=utf-8\r\n"
+                            "Content-Length: %zu\r\nConnection: close\r\n\r\n", strlen(msg));
+        send(client_fd, hdr, hlen, 0);
+        send(client_fd, msg, strlen(msg), 0);
+        return 0;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char hdr[256];
+    int hlen = snprintf(hdr, sizeof(hdr),
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                        "Cache-Control: no-cache\r\nContent-Length: %ld\r\nConnection: close\r\n\r\n", sz);
+    send(client_fd, hdr, hlen, 0);
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        send(client_fd, buf, n, 0);
+    }
+    fclose(f);
+    return 0;
+}
+
+static int handle_study_file(int client_fd, const char *method, const char *query,
+                             const char *body, int body_len) {
+    const char *fpath = study_resolve_path(query);
+    if (!fpath) return send_error(client_fd, 400, "Invalid file name");
+
+    if (strcmp(method, "GET") == 0) {
+        FILE *f = fopen(fpath, "rb");
+        if (!f) {
+            const char *hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                              "Access-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            send(client_fd, hdr, strlen(hdr), 0);
+            return 0;
+        }
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        char hdr[256];
+        int hlen = snprintf(hdr, sizeof(hdr),
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                            "Access-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\n"
+                            "Content-Length: %ld\r\nConnection: close\r\n\r\n", sz);
+        send(client_fd, hdr, hlen, 0);
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) send(client_fd, buf, n, 0);
+        fclose(f);
+        return 0;
+    }
+
+    if (strcmp(method, "POST") == 0) {
+        char tmp_path[256];
+        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", fpath);
+        FILE *f = fopen(tmp_path, "wb");
+        if (!f) return send_error(client_fd, 500, "Cannot write file");
+        if (body && body_len > 0) fwrite(body, 1, body_len, f);
+        fflush(f);
+        fclose(f);
+        rename(tmp_path, fpath);
+        sync();
+        return send_json(client_fd, 200, "{\"ok\":true}");
+    }
+    return send_error(client_fd, 405, "Method not allowed");
+}
+
+static int handle_study_preview(int client_fd, const char *body, int body_len) {
+    if (!body || body_len <= 0) return send_error(client_fd, 400, "Empty body");
+    FILE *f = fopen("/tmp/study_card.json.tmp", "wb");
+    if (!f) return send_error(client_fd, 500, "Cannot write preview");
+    fwrite(body, 1, body_len, f);
+    fclose(f);
+    rename("/tmp/study_card.json.tmp", "/tmp/study_card.json");
+    return send_json(client_fd, 200, "{\"ok\":true}");
+}
+
+static int handle_study_brush_bg(int client_fd, int content_length,
+                                 const char *body_read, int body_read_len) {
+    if (content_length <= 0 || content_length > 2 * 1024 * 1024)
+        return send_error(client_fd, 400, "Invalid image size");
+    int fd = open("/mnt/udisk/brush_bg.rgb565.tmp", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return send_error(client_fd, 500, "Cannot open udisk");
+    char fbuf[4096];
+    int total = 0;
+    int from_sock = 0;
+    while (total < content_length) {
+        int n;
+        if (!from_sock && body_read_len > 0 && total < body_read_len) {
+            int avail = body_read_len - total;
+            n = avail < (int)sizeof(fbuf) ? avail : (int)sizeof(fbuf);
+            memcpy(fbuf, body_read + total, n);
+        } else {
+            from_sock = 1;
+            int to_read = (int)sizeof(fbuf);
+            if (content_length - total < to_read) to_read = content_length - total;
+            n = recv(client_fd, fbuf, to_read, 0);
+            if (n <= 0) break;
+        }
+        if (n > 0) {
+            if (write(fd, fbuf, n) != n) {
+                close(fd);
+                unlink("/mnt/udisk/brush_bg.rgb565.tmp");
+                return send_error(client_fd, 500, "Write failed");
+            }
+            total += n;
+        }
+    }
+    close(fd);
+    if (total != content_length) {
+        unlink("/mnt/udisk/brush_bg.rgb565.tmp");
+        return send_error(client_fd, 400, "Incomplete upload");
+    }
+    rename("/mnt/udisk/brush_bg.rgb565.tmp", "/mnt/udisk/brush_bg.rgb565");
+    sync();
+    char resp[128];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"size\":%d}", total);
+    return send_json(client_fd, 200, resp);
+}
+
 static int handle_request(int client_fd) {
     char req_buf[XWEBD_REQ_BUF_SIZE];
     int total = 0;
@@ -2572,6 +2709,16 @@ static int handle_request(int client_fd) {
             if (wp == g_upload_pid) g_upload_pid = 0;
         }
     }
+
+    /* 家庭学习工作台路由 */
+    if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/studio") == 0))
+        return handle_get_studio_html(client_fd);
+    if (strcmp(path, "/api/study/file") == 0)
+        return handle_study_file(client_fd, method, query, body, body_received);
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/study/preview") == 0)
+        return handle_study_preview(client_fd, body, body_received);
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/study/brush_bg") == 0)
+        return handle_study_brush_bg(client_fd, content_length, body, body_received);
 
     /* 上传路由(特殊处理，需要额外参数) */
     if (strcmp(method, "POST") == 0) {

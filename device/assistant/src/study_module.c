@@ -376,6 +376,62 @@ static const HanziItem *find_in_bank(const char *ch)
     return NULL;
 }
 
+typedef struct {
+    char ch[16];
+    char pinyin[48];
+    char words[128];
+    char hint[192];
+} CustomHanziBuf;
+
+/* 从家长工作台自定义字库 (/mnt/udisk/custom_hanzi.txt: 字|拼音|组词|提示) 查找指定字或下一个未掌握字 */
+static bool load_custom_hanzi(const char *target_ch, const char *mastered_csv, CustomHanziBuf *out)
+{
+    FILE *f = fopen("/mnt/udisk/custom_hanzi.txt", "r");
+    if (!f) return false;
+    char line[384];
+    while (fgets(line, sizeof(line), f)) {
+        char *nl = strpbrk(line, "\r\n");
+        if (nl) *nl = '\0';
+        if (line[0] == '\0' || line[0] == '#') continue;
+        char c[16] = {0}, py[48] = {0}, wd[128] = {0}, ht[192] = {0};
+        char *p1 = strchr(line, '|');
+        if (!p1) continue;
+        size_t l0 = (size_t)(p1 - line);
+        if (l0 == 0 || l0 >= sizeof(c)) continue;
+        memcpy(c, line, l0); c[l0] = '\0';
+        if (target_ch && target_ch[0]) {
+            if (strcmp(c, target_ch) != 0) continue;
+        } else {
+            if (csv_contains(mastered_csv, c)) continue;
+        }
+        char *p2 = strchr(p1 + 1, '|');
+        if (p2) {
+            size_t l1 = (size_t)(p2 - (p1 + 1));
+            if (l1 >= sizeof(py)) l1 = sizeof(py) - 1;
+            memcpy(py, p1 + 1, l1); py[l1] = '\0';
+            char *p3 = strchr(p2 + 1, '|');
+            if (p3) {
+                size_t l2 = (size_t)(p3 - (p2 + 1));
+                if (l2 >= sizeof(wd)) l2 = sizeof(wd) - 1;
+                memcpy(wd, p2 + 1, l2); wd[l2] = '\0';
+                snprintf(ht, sizeof(ht), "%s", p3 + 1);
+            } else {
+                snprintf(wd, sizeof(wd), "%s", p2 + 1);
+            }
+        } else {
+            snprintf(py, sizeof(py), "%s", p1 + 1);
+        }
+        snprintf(out->ch, sizeof(out->ch), "%s", c);
+        snprintf(out->pinyin, sizeof(out->pinyin), "%s", py);
+        snprintf(out->words, sizeof(out->words), "%s", wd);
+        snprintf(out->hint, sizeof(out->hint), "%s", ht[0] ? ht : "爸爸妈妈定制的专属识字卡");
+        fclose(f);
+        return true;
+    }
+    fclose(f);
+    return false;
+}
+
 static void json_escape(const char *src, char *dst, size_t dst_sz)
 {
     size_t j = 0;
@@ -414,12 +470,30 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
 
     if (!action || !action[0] || strcmp(action, "next") == 0) {
         const HanziItem *pick = NULL;
+        CustomHanziBuf custom_buf;
+        HanziItem custom_item;
         bool is_review = false;
         char rev_ch[16] = {0};
 
-        /* 1. 优先复习待巩固汉字 */
-        if (csv_first(l.review, rev_ch, sizeof(rev_ch))) {
-            pick = find_in_bank(rev_ch);
+        /* 0. 优先教家长在工作台里新加的自定义汉字 */
+        if (load_custom_hanzi(NULL, l.mastered, &custom_buf)) {
+            custom_item.ch = custom_buf.ch;
+            custom_item.pinyin = custom_buf.pinyin;
+            custom_item.words = custom_buf.words;
+            custom_item.hint = custom_buf.hint;
+            pick = &custom_item;
+        }
+        /* 1. 其次复习待巩固汉字 */
+        if (!pick && csv_first(l.review, rev_ch, sizeof(rev_ch))) {
+            if (load_custom_hanzi(rev_ch, "", &custom_buf)) {
+                custom_item.ch = custom_buf.ch;
+                custom_item.pinyin = custom_buf.pinyin;
+                custom_item.words = custom_buf.words;
+                custom_item.hint = custom_buf.hint;
+                pick = &custom_item;
+            } else {
+                pick = find_in_bank(rev_ch);
+            }
             is_review = true;
         }
         /* 2. 否则按小学一年级字库顺序挑下一个未掌握的字 */
@@ -739,6 +813,46 @@ static const PoemItem *find_poem_in_bank(const char *title)
     return NULL;
 }
 
+typedef struct {
+    char title[64];
+    char author[64];
+    char lines[320];
+    char meaning[192];
+} CustomPoemBuf;
+
+/* 从家长工作台自定义古诗库 (/mnt/udisk/custom_poems.txt: 诗名|作者|句1|句2|句3|句4|意境) 查找 */
+static bool load_custom_poem(const char *target_title, CustomPoemBuf *out)
+{
+    FILE *f = fopen("/mnt/udisk/custom_poems.txt", "r");
+    if (!f) return false;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        char *nl = strpbrk(line, "\r\n");
+        if (nl) *nl = '\0';
+        if (line[0] == '\0' || line[0] == '#') continue;
+        char *parts[7] = {0};
+        int np = 0;
+        char *p = line;
+        parts[np++] = p;
+        while ((p = strchr(p, '|')) != NULL && np < 7) {
+            *p++ = '\0';
+            parts[np++] = p;
+        }
+        if (np < 6 || !parts[0][0]) continue;
+        if (target_title && target_title[0]) {
+            if (!strstr(parts[0], target_title) && !strstr(target_title, parts[0])) continue;
+        }
+        snprintf(out->title, sizeof(out->title), "%s", parts[0]);
+        snprintf(out->author, sizeof(out->author), "%s", parts[1][0] ? parts[1] : "家长定制");
+        snprintf(out->lines, sizeof(out->lines), "%s|%s|%s|%s", parts[2], parts[3], parts[4], parts[5]);
+        snprintf(out->meaning, sizeof(out->meaning), "%s", (np >= 7 && parts[6][0]) ? parts[6] : "跟着汤圆一句一句大声背诵吧！");
+        fclose(f);
+        return true;
+    }
+    fclose(f);
+    return false;
+}
+
 int study_poem_exec(const char *action, const char *title, const char *author,
                     const char *lines, const char *meaning, int highlight, int reveal,
                     char *out, size_t out_sz)
@@ -753,7 +867,15 @@ int study_poem_exec(const char *action, const char *title, const char *author,
         return 0;
     }
 
-    const PoemItem *item = find_poem_in_bank(title);
+    CustomPoemBuf cpbuf;
+    PoemItem cpitem;
+    const PoemItem *item = NULL;
+    if (title && title[0] && load_custom_poem(title, &cpbuf)) {
+        cpitem.title = cpbuf.title; cpitem.author = cpbuf.author;
+        cpitem.lines = cpbuf.lines; cpitem.meaning = cpbuf.meaning;
+        item = &cpitem;
+    }
+    if (!item) item = find_poem_in_bank(title);
     if (!item && (!action || strcmp(action, "next") == 0 || !title || !title[0])) {
         item = &g_poem_bank[g_poem_cursor % POEM_BANK_COUNT];
         g_poem_cursor++;
