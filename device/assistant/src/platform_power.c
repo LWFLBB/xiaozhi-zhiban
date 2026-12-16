@@ -242,9 +242,21 @@ static void *alarm_ring_thread(void *arg)
     FILE *af = fopen("/tmp/alarm_active", "w");
     if (af) { fputs("1", af); fclose(af); }
 
-    const char *ring_path = (access("/var/upgrade/alarm_ring.mp3", R_OK) == 0)
-                                ? "/var/upgrade/alarm_ring.mp3"
-                                : "/usr/local/resource/swf/alarm/alarm_tts.mp3";
+    char custom_ring[160] = {0};
+    FILE *rf = fopen("/tmp/alarm_ring_file", "r");
+    if (rf) {
+        if (fgets(custom_ring, sizeof(custom_ring), rf)) {
+            char *nl = strpbrk(custom_ring, "\r\n");
+            if (nl) *nl = '\0';
+        }
+        fclose(rf);
+        unlink("/tmp/alarm_ring_file");
+    }
+    const char *ring_path = (custom_ring[0] && access(custom_ring, R_OK) == 0)
+                                ? custom_ring
+                                : ((access("/var/upgrade/alarm_ring.mp3", R_OK) == 0)
+                                       ? "/var/upgrade/alarm_ring.mp3"
+                                       : "/usr/local/resource/swf/alarm/alarm_tts.mp3");
     if (mp_api_resolve() == 0 && access(ring_path, R_OK) == 0)
     {
         char furl[192];
