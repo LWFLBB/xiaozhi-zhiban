@@ -44,4 +44,18 @@ int study_brush_exec(const char *action, const char *slot, int seconds,
 int study_math_exec(const char *action, int a, int b, const char *op, int hint,
                     char *out, size_t out_sz);
 
+/**
+ * @brief 处理小学必背古诗可视化跟背与接龙翻牌 MCP 工具 (self.study.poem)
+ * @param action  "next" | "show" | "quiz" | "master" | "close"
+ * @param title   诗名 (可空，支持模糊匹配内置 20 首必背古诗或自定义)
+ * @param author  朝代作者 (自定义时可选)
+ * @param lines   4句诗用 '|' 分隔 (自定义时可选)
+ * @param meaning 白话意境说明 (自定义时可选)
+ * @param highlight 高亮第几句 (1~4, 0=不单独高亮)
+ * @param reveal  接龙模式已翻开前几句 (0~4, -1=全部显示)
+ */
+int study_poem_exec(const char *action, const char *title, const char *author,
+                    const char *lines, const char *meaning, int highlight, int reveal,
+                    char *out, size_t out_sz);
+
 #endif /* STUDY_MODULE_H */

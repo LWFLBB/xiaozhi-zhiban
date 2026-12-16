@@ -693,3 +693,123 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
     PLOG_I("STUDY", "math %s -> %d%c%d (hint=%d)", action ? action : "show", a, use_op, b, show_hint);
     return 0;
 }
+
+typedef struct {
+    const char *title;
+    const char *author;
+    const char *lines;    /* 4句用 '|' 分隔 */
+    const char *meaning;
+} PoemItem;
+
+/* 精选 20 首幼小衔接与小学一年级必背经典古诗 */
+static const PoemItem g_poem_bank[] = {
+    {"咏鹅", "唐 · 骆宾王", "鹅，鹅，鹅，|曲项向天歌。|白毛浮绿水，|红掌拨清波。", "大白鹅弯着长脖子唱歌，红脚掌在水里划来划去"},
+    {"静夜思", "唐 · 李白", "床前明月光，|疑是地上霜。|举头望明月，|低头思故乡。", "亮亮的月光照在床前像白霜，抬头看月亮好想家"},
+    {"春晓", "唐 · 孟浩然", "春眠不觉晓，|处处闻啼鸟。|夜来风雨声，|花落知多少。", "春天睡得香，醒来听见小鸟叫，猜猜风吹落了几朵花"},
+    {"悯农", "唐 · 李绅", "锄禾日当午，|汗滴禾下土。|谁知盘中餐，|粒粒皆辛苦。", "农民伯伯大太阳下种粮食，每粒米饭都要珍惜哦"},
+    {"画", "唐 · 王维", "远看山有色，|近听水无声。|春去花还在，|人来鸟不惊。", "猜谜诗！山有颜色水没声音，小鸟也不怕人，原来是幅画"},
+    {"登鹳雀楼", "唐 · 王之涣", "白日依山尽，|黄河入海流。|欲穷千里目，|更上一层楼。", "夕阳落山黄河奔流，想看得更远就要再爬高一层楼"},
+    {"望庐山瀑布", "唐 · 李白", "日照香炉生紫烟，|遥看瀑布挂前川。|飞流直下三千尺，|疑是银河落九天。", "高高的瀑布哗啦啦飞流直下，像天上的银河落下来"},
+    {"小池", "宋 · 杨万里", "泉眼无声惜细流，|树阴照水爱晴柔。|小荷才露尖尖角，|早有蜻蜓立上头。", "刚冒出尖尖角的小荷叶上，早就停着一只可爱的小蜻蜓"},
+    {"池上", "唐 · 白居易", "小娃撑小艇，|偷采白莲回。|不解藏踪迹，|浮萍一道开。", "调皮小娃娃划船偷采白莲，小船把水面浮萍划开一条路"},
+    {"咏柳", "唐 · 贺知章", "碧玉妆成一树高，|万条垂下绿丝绦。|不知细叶谁裁出，|二月春风似剪刀。", "柳树像绿丝带一样随风飘，原来是春风这把小剪刀剪出来的"},
+    {"村居", "清 · 高鼎", "草长莺飞二月天，|拂堤杨柳醉春烟。|儿童散学归来早，|忙趁东风放纸鸢。", "春天小草长高小鸟飞，小朋友放学后开开心心放风筝"},
+    {"早发白帝城", "唐 · 李白", "朝辞白帝彩云间，|千里江陵一日还。|两岸猿声啼不住，|轻舟已过万重山。", "听着山谷里小猴子的叫声，轻快的小船嗖一下就过万重山"},
+    {"游子吟", "唐 · 孟郊", "慈母手中线，|游子身上衣。|临行密密缝，|意恐迟迟归。", "妈妈一针一线细心缝衣服，满满都是对宝宝最温暖的爱"},
+    {"江雪", "唐 · 柳宗元", "千山鸟飞绝，|万径人踪灭。|孤舟蓑笠翁，|独钓寒江雪。", "漫天大雪静悄悄，只有一位戴斗笠的老爷爷在江边钓鱼"},
+    {"草", "唐 · 白居易", "离离原上草，|一岁一枯荣。|野火烧不尽，|春风吹又生。", "小草真勇敢，冬天枯萎了，春天微风一吹又绿油油长出来"},
+    {"江南", "汉乐府", "江南可采莲，|莲叶何田田。|鱼戏莲叶间，|鱼戏莲叶东。", "大大的荷叶挨在一起，调皮的小鱼在荷叶底下捉迷藏"},
+    {"寻隐者不遇", "唐 · 贾岛", "松下问童子，|言师采药去。|只在此山中，|云深不知处。", "松树下问小童师父去哪了，他说就在云雾缭绕的大山里采药"},
+    {"山行", "唐 · 杜牧", "远上寒山石径斜，|白云生处有人家。|停车坐爱枫林晚，|霜叶红于二月花。", "秋天的枫叶被霜染得红彤彤的，比春天的花朵还要好看"},
+    {"绝句", "唐 · 杜甫", "两个黄鹂鸣翠柳，|一行白鹭上青天。|窗含西岭千秋雪，|门泊东吴万里船。", "两只黄鹂在翠绿柳树唱歌，一行白鹭飞上蓝蓝的天空"},
+    {"梅花", "宋 · 王安石", "墙角数枝梅，|凌寒独自开。|遥知不是雪，|为有暗香来。", "寒冬里墙角梅花不怕冷，远远就能闻到甜甜的清香"}
+};
+
+#define POEM_BANK_COUNT ((int)(sizeof(g_poem_bank) / sizeof(g_poem_bank[0])))
+static int g_poem_cursor = 0;
+
+static const PoemItem *find_poem_in_bank(const char *title)
+{
+    if (!title || !title[0]) return NULL;
+    for (int i = 0; i < POEM_BANK_COUNT; i++) {
+        if (strstr(title, g_poem_bank[i].title) || strstr(g_poem_bank[i].title, title)) {
+            return &g_poem_bank[i];
+        }
+    }
+    return NULL;
+}
+
+int study_poem_exec(const char *action, const char *title, const char *author,
+                    const char *lines, const char *meaning, int highlight, int reveal,
+                    char *out, size_t out_sz)
+{
+    StudyLedger l;
+    ledger_load(&l);
+    long ts = (long)time(NULL);
+
+    if (action && strcmp(action, "close") == 0) {
+        write_card_json("{\"mode\":\"none\",\"ts\":0}\n");
+        snprintf(out, out_sz, "已关闭古诗卡片，回到待机时钟。");
+        return 0;
+    }
+
+    const PoemItem *item = find_poem_in_bank(title);
+    if (!item && (!action || strcmp(action, "next") == 0 || !title || !title[0])) {
+        item = &g_poem_bank[g_poem_cursor % POEM_BANK_COUNT];
+        g_poem_cursor++;
+    }
+
+    const char *use_title = (title && title[0]) ? title : (item ? item->title : "静夜思");
+    const char *use_author = (author && author[0]) ? author : (item ? item->author : "古诗");
+    const char *use_lines = (lines && lines[0]) ? lines : (item ? item->lines : "");
+    const char *use_mean = (meaning && meaning[0]) ? meaning : (item ? item->meaning : "跟着汤圆一句一句大声背诵吧！");
+
+    if (action && strcmp(action, "master") == 0) {
+        l.stars++;
+        ledger_touch_checkin(&l);
+        ledger_save(&l);
+
+        char jbuf[512];
+        char e_t[64];
+        json_escape(use_title, e_t, sizeof(e_t));
+        snprintf(jbuf, sizeof(jbuf),
+                 "{\"mode\":\"reward\",\"ts\":%ld,\"title\":\"背得真棒！\","
+                 "\"sub\":\"会背《%s》  +1 颗金星\",\"stars\":%d,\"streak\":%d}\n",
+                 ts, e_t, l.stars, l.streak);
+        write_card_json(jbuf);
+
+        snprintf(out, out_sz,
+                 "太厉害了！团团背会了《%s》，奖励1颗金星（累计%d颗金星，连续打卡%d天）。请大力夸奖团团！",
+                 use_title, l.stars, l.streak);
+        PLOG_I("STUDY", "poem master -> %s, stars=%d", use_title, l.stars);
+        return 0;
+    }
+
+    int is_quiz = (action && strcmp(action, "quiz") == 0) || (reveal >= 0 && reveal < 4);
+    int use_reveal = is_quiz ? (reveal >= 0 ? reveal : 1) : 4;
+    int use_hl = (highlight >= 1 && highlight <= 4) ? highlight : (is_quiz ? (use_reveal < 4 ? use_reveal + 1 : 4) : 1);
+
+    char jbuf[1280];
+    char e_t[64], e_a[64], e_l[384], e_m[256];
+    json_escape(use_title, e_t, sizeof(e_t));
+    json_escape(use_author, e_a, sizeof(e_a));
+    json_escape(use_lines, e_l, sizeof(e_l));
+    json_escape(use_mean, e_m, sizeof(e_m));
+    snprintf(jbuf, sizeof(jbuf),
+             "{\"mode\":\"poem\",\"ts\":%ld,\"title\":\"%s\",\"author\":\"%s\","
+             "\"lines\":\"%s\",\"meaning\":\"%s\",\"hl\":%d,\"reveal\":%d,\"stars\":%d,\"streak\":%d}\n",
+             ts, e_t, e_a, e_l, e_m, use_hl, use_reveal, l.stars, l.streak);
+    write_card_json(jbuf);
+
+    if (is_quiz) {
+        snprintf(out, out_sz,
+                 "已在屏幕开启《%s》接龙翻牌模式（已翻开前%d句，第%d句已遮挡）。全诗：%s。请念出前面已翻开的诗句，让团团接下一句！",
+                 use_title, use_reveal, use_reveal < 4 ? use_reveal + 1 : 4, use_lines);
+    } else {
+        snprintf(out, out_sz,
+                 "已在屏幕展示古诗《%s》（%s）：%s。大意：%s。当前高亮第%d句，请温柔领读让团团跟着背！",
+                 use_title, use_author, use_lines, use_mean, use_hl);
+    }
+    PLOG_I("STUDY", "poem %s -> %s (hl=%d, reveal=%d)", action ? action : "show", use_title, use_hl, use_reveal);
+    return 0;
+}

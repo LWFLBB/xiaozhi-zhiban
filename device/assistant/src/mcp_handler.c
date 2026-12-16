@@ -659,6 +659,24 @@ static int exec_tool(mcp_handler_t *mcp, const char *name, const char *args_json
         return study_math_exec(action, a, b, op, hint, result, result_size);
     }
 
+    /* 小学必背古诗可视化跟背 & 接龙翻牌 (self.study.poem) */
+    if (strcmp(name, "self.study.poem") == 0)
+    {
+        char action[32] = {0};
+        char title[64] = {0};
+        char author[64] = {0};
+        char lines[320] = {0};
+        char meaning[192] = {0};
+        find_string(args_json, args_len, "action", action, sizeof(action));
+        find_string(args_json, args_len, "title", title, sizeof(title));
+        find_string(args_json, args_len, "author", author, sizeof(author));
+        find_string(args_json, args_len, "lines", lines, sizeof(lines));
+        find_string(args_json, args_len, "meaning", meaning, sizeof(meaning));
+        int hl = (int)find_int(args_json, args_len, "highlight", 1);
+        int rev = (int)find_int(args_json, args_len, "reveal", -1);
+        return study_poem_exec(action, title, author, lines, meaning, hl, rev, result, result_size);
+    }
+
     /* 设备端本地闹钟 (/var/upgrade/alarms.conf: HH:MM|repeat|label) */
     if (strcmp(name, "self.alarm.set") == 0)
     {
@@ -967,6 +985,7 @@ void mcp_handler_process_message(mcp_handler_t *mcp, const char *json, size_t le
                                  "{\"name\":\"self.music.stop\",\"description\":\"Stop currently playing music. 停止播放音乐/别唱了/暂停\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
                                  "{\"name\":\"self.study.hanzi\",\"description\":\"Primary school Hanzi learning card & local progress ledger on screen. 学汉字/认字/考汉字/识字卡/查学习进度/学完了/记住了\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"next (pick next/review char and show on screen), show (display specific char), master (mark char mastered +1 star), review (add to review list), status (check ledger & daily todos), close (return to clock)\"},\"char\":{\"type\":\"string\",\"description\":\"Single Chinese character, e.g. 火\"},\"pinyin\":{\"type\":\"string\",\"description\":\"Optional pinyin with tone\"},\"words\":{\"type\":\"string\",\"description\":\"Optional example words\"},\"hint\":{\"type\":\"string\",\"description\":\"Optional fun memory hint\"},\"quiz\":{\"type\":\"integer\",\"description\":\"1=hide pinyin for quiz, 0=normal\"}},\"required\":[\"action\"]}},"
                                  "{\"name\":\"self.study.math\",\"description\":\"Visual math Ten-Frame & Make-10 (凑十法) learning card on screen for ages 4-7. 玩数学游戏/出数学题/算术/加减法/凑十法/答对了\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"show (display equation + Ten-Frame dots), hint (highlight make-10 borrowing dots), correct (celebrate +1 star), close (return to clock)\"},\"a\":{\"type\":\"integer\",\"description\":\"First number 0-20\"},\"b\":{\"type\":\"integer\",\"description\":\"Second number 0-20\"},\"op\":{\"type\":\"string\",\"description\":\"+ or -\"},\"hint\":{\"type\":\"integer\",\"description\":\"1=show make-10 hint, 0=normal\"}},\"required\":[\"action\"]}},"
+                                 "{\"name\":\"self.study.poem\",\"description\":\"Visual classical Chinese poem card for kids to read along or play fill-in-the-blank recitation (背古诗/学古诗/古诗接龙/下一首诗/背会了).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"next (pick next poem), show (display poem with line highlight), quiz (hide upcoming lines for recitation), master (celebrate +1 star), close (return to clock)\"},\"title\":{\"type\":\"string\",\"description\":\"Poem title e.g. 静夜思, 咏鹅, 春晓\"},\"author\":{\"type\":\"string\",\"description\":\"Optional author\"},\"lines\":{\"type\":\"string\",\"description\":\"Optional 4 lines separated by |\"},\"highlight\":{\"type\":\"integer\",\"description\":\"Line 1-4 to highlight\"},\"reveal\":{\"type\":\"integer\",\"description\":\"In quiz mode, how many lines 0-4 are revealed\"}},\"required\":[\"action\"]}},"
                                  "{\"name\":\"self.habit.brush\",\"description\":\"Daily tooth-brushing todo & visual 2-minute countdown timer on screen. 刷牙/开始刷牙/刷牙倒计时/刷完牙了/打卡刷牙\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"start (visual timer), done (mark today's AM/PM brushing complete +1 star), stop (cancel timer)\"},\"slot\":{\"type\":\"string\",\"description\":\"Optional am or pm\"},\"seconds\":{\"type\":\"integer\",\"description\":\"Timer seconds, default 120\"}},\"required\":[\"action\"]}},"
                                  "{\"name\":\"self.alarm.set\",\"description\":\"Set a local alarm or countdown timer on device. 定闹钟/设闹钟/几分钟后提醒\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hour\":{\"type\":\"integer\",\"description\":\"Hour 0-23\"},\"minute\":{\"type\":\"integer\",\"description\":\"Minute 0-59\"},\"delay_minutes\":{\"type\":\"integer\",\"description\":\"Optional countdown minutes from now\"},\"repeat\":{\"type\":\"string\",\"description\":\"once, daily, or workday\"},\"label\":{\"type\":\"string\",\"description\":\"Short label, e.g. 起床, 刷牙\"}}}},"
                                  "{\"name\":\"self.alarm.manage\",\"description\":\"List, cancel, or clear local alarms. 查闹钟/取消闹钟/删除所有闹钟\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"list, cancel, or clear\"},\"hour\":{\"type\":\"integer\"},\"minute\":{\"type\":\"integer\"}},\"required\":[\"action\"]}},"
