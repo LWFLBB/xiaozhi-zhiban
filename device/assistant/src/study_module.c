@@ -595,8 +595,10 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
         write_card_json(jbuf);
 
         snprintf(out, out_sz,
-                 "已记录%s掌握「%s」字！奖励1颗金星，累计%d颗金星，已掌握%d/%d字。请简短大力夸奖团团，并立刻热情问团团“还要继续学下一个新字吗？”，团团说好就立刻调用 self.study.hanzi(action=\"next\")！",
-                 newly ? "新" : "巩固", ch, l.stars, mastered_cnt, HANZI_BANK_COUNT);
+                 "【请立刻大声读出结果页】太棒啦！掌握了「%s」字，奖励1颗金星，现在累计%d颗金星啦！"
+                 "读完后必须热情问团团：“还要继续学下一个新字吗？”"
+                 "若团团说要/继续，立刻调用 self.study.hanzi(action=\"next\")；若说不要/不玩了，调用 self.study.hanzi(action=\"close\") 退出！",
+                 ch, l.stars);
         PLOG_I("STUDY", "hanzi master -> %s, stars=%d, mastered=%d", ch, l.stars, mastered_cnt);
         return 0;
     }
@@ -785,7 +787,9 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
         write_card_json(jbuf);
 
         snprintf(out, out_sz,
-                 "太棒了！%d%c%d=%d 答对，已奖励1颗金星（累计%d颗金星）。请简短开心夸奖团团，并立刻热情问团团“准备好挑战下一道新题了吗？”，如果团团说好/继续，请立刻调用 self.study.math(action=\"next\") 出新题！",
+                 "【请立刻大声读出结果页】算对啦！%d %c %d 等于 %d，真聪明，奖励1颗金星，现在累计%d颗金星啦！"
+                 "读完后必须热情问团团：“还要继续挑战下一道数学题吗？”"
+                 "若团团说要/继续，立刻调用 self.study.math(action=\"next\")；若说不要/不玩了，调用 self.study.math(action=\"close\") 退出！",
                  a, use_op, b, ans, l.stars);
         PLOG_I("STUDY", "math correct -> %d%c%d=%d, stars=%d", a, use_op, b, ans, l.stars);
         return 0;
@@ -951,8 +955,10 @@ int study_poem_exec(const char *action, const char *title, const char *author,
         write_card_json(jbuf);
 
         snprintf(out, out_sz,
-                 "太厉害了！团团背会了《%s》，奖励1颗金星（累计%d颗金星，连续打卡%d天）。请大力夸奖团团！",
-                 use_title, l.stars, l.streak);
+                 "【请立刻大声读出结果页】背得真棒！会背《%s》啦，奖励1颗金星，现在累计%d颗金星啦！"
+                 "读完后必须热情问团团：“还要继续背下一首古诗吗？”"
+                 "若团团说要/继续，立刻调用 self.study.poem(action=\"next\")；若说不要/不玩了，调用 self.study.poem(action=\"close\") 退出！",
+                 use_title, l.stars);
         PLOG_I("STUDY", "poem master -> %s, stars=%d", use_title, l.stars);
         return 0;
     }
