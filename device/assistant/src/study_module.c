@@ -595,8 +595,8 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
         write_card_json(jbuf);
 
         snprintf(out, out_sz,
-                 "已记录%s掌握「%s」字！奖励1颗金星，累计%d颗金星，已掌握%d/%d字，连续打卡%d天。请大力夸奖团团！",
-                 newly ? "新" : "巩固", ch, l.stars, mastered_cnt, HANZI_BANK_COUNT, l.streak);
+                 "已记录%s掌握「%s」字！奖励1颗金星，累计%d颗金星，已掌握%d/%d字。请简短大力夸奖团团，并立刻热情问团团“还要继续学下一个新字吗？”，团团说好就立刻调用 self.study.hanzi(action=\"next\")！",
+                 newly ? "新" : "巩固", ch, l.stars, mastered_cnt, HANZI_BANK_COUNT);
         PLOG_I("STUDY", "hanzi master -> %s, stars=%d, mastered=%d", ch, l.stars, mastered_cnt);
         return 0;
     }
@@ -699,6 +699,26 @@ int study_brush_exec(const char *action, const char *slot, int seconds,
     return -1;
 }
 
+typedef struct {
+    int a;
+    int b;
+    char op;
+} MathItem;
+
+/* 24 道精选 20 以内凑十法与趣味加减法不重复轮换题库 */
+static const MathItem g_math_bank[] = {
+    {8, 5, '+'}, {9, 4, '+'}, {7, 6, '+'}, {6, 5, '+'},
+    {9, 7, '+'}, {8, 6, '+'}, {7, 5, '+'}, {9, 3, '+'},
+    {8, 4, '+'}, {9, 6, '+'}, {7, 4, '+'}, {6, 6, '+'},
+    {8, 7, '+'}, {9, 5, '+'}, {7, 7, '+'}, {8, 8, '+'},
+    {9, 8, '+'}, {6, 7, '+'}, {12, 4, '-'}, {13, 5, '-'},
+    {11, 3, '-'}, {14, 6, '-'}, {15, 7, '-'}, {10, 4, '-'}
+};
+#define MATH_BANK_COUNT ((int)(sizeof(g_math_bank) / sizeof(g_math_bank[0])))
+static int g_math_cursor = -1;
+static int g_math_last_a = 8, g_math_last_b = 5;
+static char g_math_last_op = '+';
+
 int study_math_exec(const char *action, int a, int b, const char *op, int hint,
                     char *out, size_t out_sz)
 {
@@ -712,14 +732,44 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
         return 0;
     }
 
-    char use_op = (op && op[0] == '-') ? '-' : '+';
-    if (a < 0) a = 0;
+    if (!action || !action[0] || strcmp(action, "next") == 0) {
+        if (g_math_cursor < 0) {
+            g_math_cursor = (int)(ts % MATH_BANK_COUNT);
+        }
+        const MathItem *m = &g_math_bank[g_math_cursor % MATH_BANK_COUNT];
+        g_math_cursor++;
+        a = m->a;
+        b = m->b;
+        g_math_last_a = a;
+        g_math_last_b = b;
+        g_math_last_op = m->op;
+        int ans = (m->op == '+') ? (a + b) : (a - b);
+
+        char jbuf[512];
+        snprintf(jbuf, sizeof(jbuf),
+                 "{\"mode\":\"math\",\"ts\":%ld,\"a\":%d,\"b\":%d,\"op\":\"%c\","
+                 "\"ans\":%d,\"hint\":0,\"stars\":%d,\"streak\":%d}\n",
+                 ts, a, b, m->op, ans, l.stars, l.streak);
+        write_card_json(jbuf);
+
+        snprintf(out, out_sz,
+                 "已在屏幕展示全新第%d题：%d %c %d = ?（配有彩色十格阵圆点）。请用欢快的语气把这道新题念给团团，引导看屏幕算一算！",
+                 (g_math_cursor % MATH_BANK_COUNT) + 1, a, m->op, b);
+        PLOG_I("STUDY", "math next -> %d%c%d=%d", a, m->op, b, ans);
+        return 0;
+    }
+
+    char use_op = (op && op[0] == '-') ? '-' : ((op && op[0] == '+') ? '+' : g_math_last_op);
+    if (a < 0) a = g_math_last_a;
+    if (b < 0) b = g_math_last_b;
     if (a > 20) a = 20;
-    if (b < 0) b = 0;
     if (b > 20) b = 20;
     if (use_op == '-' && b > a) {
         int tmp = a; a = b; b = tmp;
     }
+    g_math_last_a = a;
+    g_math_last_b = b;
+    g_math_last_op = use_op;
     int ans = (use_op == '+') ? (a + b) : (a - b);
 
     if (action && strcmp(action, "correct") == 0) {
@@ -735,8 +785,8 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
         write_card_json(jbuf);
 
         snprintf(out, out_sz,
-                 "太棒了！%d%c%d=%d 答对，已奖励1颗金星（累计%d颗金星，连续打卡%d天）。请大力夸奖团团！",
-                 a, use_op, b, ans, l.stars, l.streak);
+                 "太棒了！%d%c%d=%d 答对，已奖励1颗金星（累计%d颗金星）。请简短开心夸奖团团，并立刻热情问团团“准备好挑战下一道新题了吗？”，如果团团说好/继续，请立刻调用 self.study.math(action=\"next\") 出新题！",
+                 a, use_op, b, ans, l.stars);
         PLOG_I("STUDY", "math correct -> %d%c%d=%d, stars=%d", a, use_op, b, ans, l.stars);
         return 0;
     }
@@ -761,7 +811,7 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
                  a, use_op, b);
     } else {
         snprintf(out, out_sz,
-                 "已在屏幕展示数学十格阵卡片：%d %c %d = ?（配有%d个蓝点和%d个橙点）。请温柔出题让团团看屏幕算一算！",
+                 "已在屏幕展示数学十格阵卡片：%d %c %d = ?（配有%d个绿珠和%d个橙珠）。请温柔出题让团团看屏幕算一算！",
                  a, use_op, b, a, b);
     }
     PLOG_I("STUDY", "math %s -> %d%c%d (hint=%d)", action ? action : "show", a, use_op, b, show_hint);
