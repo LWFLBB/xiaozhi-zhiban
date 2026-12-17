@@ -8,6 +8,7 @@
 
 #include "study_module.h"
 #include "plog.h"
+#include "../../xwebd/include/zhiban_license.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -494,6 +495,11 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
     long ts = (long)time(NULL);
     int mastered_cnt = csv_count(l.mastered);
 
+    if ((!action || strcmp(action, "close") != 0) && !zb_is_pro_activated()) {
+        snprintf(out, out_sz, "当前设备为 Lite 基础版，暂未开启屏幕识字卡片功能。请用手机打开学习工作台输入 Pro 激活码即可解锁！");
+        return 0;
+    }
+
     if (!action || !action[0] || strcmp(action, "next") == 0) {
         const HanziItem *pick = NULL;
         CustomHanziBuf custom_buf;
@@ -876,6 +882,10 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
         snprintf(out, out_sz, "已关闭数学卡片，回到待机时钟。");
         return 0;
     }
+    if (!zb_is_pro_activated()) {
+        snprintf(out, out_sz, "当前设备为 Lite 基础版，暂未开启屏幕数学十格阵卡片。请用手机打开学习工作台输入 Pro 激活码即可解锁！");
+        return 0;
+    }
 
     if (!action || !action[0] || strcmp(action, "next") == 0) {
         char use_op = 0;
@@ -1240,6 +1250,10 @@ int study_poem_exec(const char *action, const char *title, const char *author,
     if (action && strcmp(action, "close") == 0) {
         write_card_json("{\"mode\":\"none\",\"ts\":0}\n");
         snprintf(out, out_sz, "已关闭古诗卡片，回到待机时钟。");
+        return 0;
+    }
+    if (!zb_is_pro_activated()) {
+        snprintf(out, out_sz, "当前设备为 Lite 基础版，暂未开启屏幕古诗跟背卡片。请用手机打开学习工作台输入 Pro 激活码即可解锁！");
         return 0;
     }
 

@@ -15,6 +15,7 @@
  */
 #include "xwebd_config.h"
 #include "plugin_gateway.h"
+#include "zhiban_license.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -2585,6 +2586,11 @@ static int handle_study_file(int client_fd, const char *method, const char *quer
     }
 
     if (strcmp(method, "POST") == 0) {
+        if ((strstr(query, "name=hanzi") || strstr(query, "name=poems") ||
+             strstr(query, "name=math_cfg") || strstr(query, "name=poem_cfg")) &&
+            !zb_is_pro_activated()) {
+            return send_error(client_fd, 403, "Pro edition required");
+        }
         if (content_length < 0 || content_length > 512 * 1024)
             return send_error(client_fd, 400, "Invalid content length");
         char tmp_path[256];
@@ -2638,6 +2644,9 @@ static int handle_study_file(int client_fd, const char *method, const char *quer
 
 static int handle_study_preview(int client_fd, const char *body, int body_len) {
     if (!body || body_len <= 0) return send_error(client_fd, 400, "Empty body");
+    if (!strstr(body, "\"none\"") && !zb_is_pro_activated()) {
+        return send_error(client_fd, 403, "Pro edition required");
+    }
     FILE *f = fopen("/tmp/study_card.json.tmp", "wb");
     if (!f) return send_error(client_fd, 500, "Cannot write preview");
     fwrite(body, 1, body_len, f);
@@ -2709,8 +2718,60 @@ static int handle_study_clock_bg(int client_fd, const char *method, const char *
         return send_json(client_fd, 200, "{\"ok\":true,\"cleared\":true}");
     }
     if (strcmp(method, "POST") == 0) {
+        if (!zb_is_pro_activated()) {
+            return send_error(client_fd, 403, "Pro edition required");
+        }
         return handle_study_rgb565_upload(client_fd, "/mnt/udisk/clock_bg.rgb565",
                                           content_length, body_read, body_read_len);
+    }
+    return send_error(client_fd, 405, "Method not allowed");
+}
+
+static int handle_license(int client_fd, const char *method, const char *body, int body_len) {
+    char mid[32];
+    zb_get_machine_id(mid, sizeof(mid));
+    if (strcmp(method, "GET") == 0) {
+        bool pro = zb_is_pro_activated();
+        char resp[192];
+        snprintf(resp, sizeof(resp),
+                 "{\"pro\":%s,\"edition\":\"%s\",\"machine_id\":\"%s\"}",
+                 pro ? "true" : "false", pro ? "Pro" : "Lite", mid);
+        return send_json(client_fd, 200, resp);
+    }
+    if (strcmp(method, "POST") == 0) {
+        if (!body || body_len <= 0 || body_len > 1024)
+            return send_error(client_fd, 400, "Invalid license payload");
+        char req[1025];
+        memcpy(req, body, (size_t)body_len);
+        req[body_len] = '\0';
+        char key[256] = {0};
+        const char *kp = strstr(req, "\"key\"");
+        if (kp) {
+            const char *colon = strchr(kp + 5, ':');
+            const char *q1 = colon ? strchr(colon, '"') : NULL;
+            const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
+            if (q1 && q2 && q2 > q1 + 1) {
+                size_t kl = (size_t)(q2 - (q1 + 1));
+                if (kl >= sizeof(key)) kl = sizeof(key) - 1;
+                memcpy(key, q1 + 1, kl);
+                key[kl] = '\0';
+            }
+        } else {
+            snprintf(key, sizeof(key), "%s", req);
+        }
+        if (!zb_verify_license_token(key, mid)) {
+            return send_json(client_fd, 403, "{\"ok\":false,\"error\":\"授权码无效或与本机机器码不匹配\"}");
+        }
+        FILE *f = fopen(ZB_LICENSE_FILE ".tmp", "w");
+        if (!f) return send_error(client_fd, 500, "Cannot save license");
+        fprintf(f, "%s\n", key);
+        fclose(f);
+        rename(ZB_LICENSE_FILE ".tmp", ZB_LICENSE_FILE);
+        sync();
+        char resp[192];
+        snprintf(resp, sizeof(resp),
+                 "{\"ok\":true,\"pro\":true,\"edition\":\"Pro\",\"machine_id\":\"%s\"}", mid);
+        return send_json(client_fd, 200, resp);
     }
     return send_error(client_fd, 405, "Method not allowed");
 }
@@ -2796,7 +2857,9 @@ static int handle_request(int client_fd) {
         }
     }
 
-    /* 家庭学习工作台路由 */
+    /* 家庭学习工作台与授权路由 */
+    if (strcmp(path, "/api/license") == 0)
+        return handle_license(client_fd, method, body, body_received);
     if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/studio") == 0))
         return handle_get_studio_html(client_fd);
     if (strcmp(path, "/api/study/file") == 0)
