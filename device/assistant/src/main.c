@@ -3318,6 +3318,9 @@ int main(int argc, char *argv[])
             else if (cur == kStateListening && app->pending_study_prompt[0] &&
                      protocol_handler_is_connected(&app->proto))
             {
+                protocol_handler_send_abort(&app->proto, "study_cast");
+                protocol_handler_send_start_listening(&app->proto,
+                    app->listening_mode == LISTENING_MODE_REALTIME ? "realtime" : "auto");
                 protocol_handler_send_wake_text(&app->proto, app->pending_study_prompt);
                 app->pending_study_prompt[0] = '\0';
             }

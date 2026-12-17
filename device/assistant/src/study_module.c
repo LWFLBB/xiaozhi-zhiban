@@ -609,8 +609,8 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
                      ch, prof.child_name);
         } else {
             snprintf(out, out_sz,
-                     "已在屏幕米字格展示「%s」(拼音:%s, 组词:%s)。请温柔讲解给%s听。",
-                     ch, use_py, use_wd, prof.child_name);
+                     "已在屏幕米字格展示「%s」(拼音:%s, 组词:%s, 字理:%s)。请用生动有趣的话教%s认这个字并引导跟读或造句。",
+                     ch, use_py, use_wd, use_ht, prof.child_name);
         }
         PLOG_I("STUDY", "hanzi show -> %s (quiz=%d)", ch, quiz);
         return 0;
