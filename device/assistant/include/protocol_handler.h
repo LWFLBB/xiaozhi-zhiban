@@ -114,6 +114,7 @@ int protocol_handler_send_start_listening(protocol_handler_t *proto, const char 
 int protocol_handler_send_stop_listening(protocol_handler_t *proto);
 int protocol_handler_send_abort(protocol_handler_t *proto, const char *reason);
 int protocol_handler_send_json(protocol_handler_t *proto, const char *json, size_t len);
+int protocol_handler_send_wake_text(protocol_handler_t *proto, const char *text);
 void protocol_handler_clear_send_queue(protocol_handler_t *proto);
 
 void timestamp_queue_init(timestamp_queue_t *q);

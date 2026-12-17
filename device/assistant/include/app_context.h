@@ -84,6 +84,7 @@ typedef struct app_context_t {
     volatile int pending_api_activate;
     volatile int pending_api_config;
     char pending_config_buf[256];
+    char pending_study_prompt[512];
 
     uint64_t listen_timeout_ms;
     uint64_t session_timeout_ms;

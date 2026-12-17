@@ -2652,6 +2652,42 @@ static int handle_study_preview(int client_fd, const char *body, int body_len) {
     fwrite(body, 1, body_len, f);
     fclose(f);
     rename("/tmp/study_card.json.tmp", "/tmp/study_card.json");
+
+    /* 若工作台传了 prompt，同步写入并唤醒小智主动进入互动教学 */
+    const char *pp = strstr(body, "\"prompt\"");
+    if (pp) {
+        const char *colon = strchr(pp + 8, ':');
+        const char *q1 = colon ? strchr(colon, '"') : NULL;
+        if (q1) {
+            q1++;
+            char pbuf[512];
+            size_t j = 0;
+            for (const char *s = q1; *s && j + 1 < sizeof(pbuf); s++) {
+                if (*s == '\\' && s[1]) {
+                    s++;
+                    if (*s == 'n' || *s == 'r') pbuf[j++] = ' ';
+                    else pbuf[j++] = *s;
+                } else if (*s == '"') {
+                    break;
+                } else {
+                    pbuf[j++] = *s;
+                }
+            }
+            pbuf[j] = '\0';
+            if (j > 0) {
+                FILE *pf = fopen("/tmp/study_prompt.txt.tmp", "wb");
+                if (pf) {
+                    fwrite(pbuf, 1, j, pf);
+                    fclose(pf);
+                    rename("/tmp/study_prompt.txt.tmp", "/tmp/study_prompt.txt");
+                    char wcmd[] = "{\"cmd\":\"wakeup\"}";
+                    if (send_sair_cmd(wcmd, sizeof(wcmd) - 1) == 0) {
+                        signal_sair("学习投屏唤醒");
+                    }
+                }
+            }
+        }
+    }
     return send_json(client_fd, 200, "{\"ok\":true}");
 }
 

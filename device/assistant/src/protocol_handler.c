@@ -617,6 +617,34 @@ int protocol_handler_send_json(protocol_handler_t *proto, const char *json, size
     return websocket_send_text(&proto->ws, json) ? 0 : -1;
 }
 
+int protocol_handler_send_wake_text(protocol_handler_t *proto, const char *text)
+{
+    if (!proto || !text || !text[0]) return -1;
+    if (!proto->connected || !proto->hello_received) return -1;
+
+    char esc[640];
+    size_t j = 0;
+    for (size_t i = 0; text[i] && j + 3 < sizeof(esc); i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (c == '"' || c == '\\') {
+            esc[j++] = '\\';
+            esc[j++] = (char)c;
+        } else if (c == '\n' || c == '\r' || c == '\t') {
+            esc[j++] = ' ';
+        } else if (c >= 0x20) {
+            esc[j++] = (char)c;
+        }
+    }
+    esc[j] = '\0';
+
+    char json[768];
+    snprintf(json, sizeof(json),
+             "{\"session_id\":\"%s\",\"type\":\"listen\",\"state\":\"detect\",\"text\":\"%s\"}",
+             proto->session_id, esc);
+    PLOG_I("PROTO", "发送学习引导词: %s", esc);
+    return websocket_send_text(&proto->ws, json) ? 0 : -1;
+}
+
 void protocol_handler_clear_send_queue(protocol_handler_t *proto)
 {
     if (!proto) return;

@@ -2080,6 +2080,11 @@ static void on_state_changed(xiaozhi_state_t from, xiaozhi_state_t to, void *use
                 protocol_handler_send_start_listening(&app->proto,
                     app->listening_mode == LISTENING_MODE_REALTIME ? "realtime" : "auto");
             }
+            if (app->pending_study_prompt[0])
+            {
+                protocol_handler_send_wake_text(&app->proto, app->pending_study_prompt);
+                app->pending_study_prompt[0] = '\0';
+            }
         }
         if (app->recorder_initialized)
         {
@@ -3291,16 +3296,30 @@ int main(int argc, char *argv[])
             memset(app->pending_config_buf, 0, sizeof(app->pending_config_buf));
         }
 
-        /* 处理API唤醒请求 */
+        /* 处理API唤醒请求（支持工作台投屏携带学习引导词） */
         if (app->pending_api_wakeup)
         {
             app->pending_api_wakeup = 0;
-            PLOG_I("API", "处理挂起的唤醒请求");
+            FILE *pf = fopen("/tmp/study_prompt.txt", "r");
+            if (pf)
+            {
+                size_t pn = fread(app->pending_study_prompt, 1, sizeof(app->pending_study_prompt) - 1, pf);
+                app->pending_study_prompt[pn] = '\0';
+                fclose(pf);
+                unlink("/tmp/study_prompt.txt");
+            }
+            PLOG_I("API", "处理挂起的唤醒请求 (prompt=%s)", app->pending_study_prompt[0] ? "yes" : "no");
             xiaozhi_state_t cur = state_machine_get_state(&app->sm);
-            if (cur == kStateIdle)
+            if (cur == kStateIdle || cur == kStateSpeaking)
             {
                 app->pending_wakeup = 1;
                 app->pending_wakeup_type = 0;
+            }
+            else if (cur == kStateListening && app->pending_study_prompt[0] &&
+                     protocol_handler_is_connected(&app->proto))
+            {
+                protocol_handler_send_wake_text(&app->proto, app->pending_study_prompt);
+                app->pending_study_prompt[0] = '\0';
             }
         }
 
