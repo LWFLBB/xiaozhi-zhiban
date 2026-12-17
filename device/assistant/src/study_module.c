@@ -15,10 +15,34 @@
 #include <time.h>
 #include <unistd.h>
 
-#define LEDGER_PATH "/var/upgrade/study_ledger.conf"
-#define LEDGER_TMP  "/var/upgrade/study_ledger.conf.tmp"
-#define CARD_PATH   "/tmp/study_card.json"
-#define CARD_TMP    "/tmp/study_card.json.tmp"
+#define LEDGER_PATH  "/var/upgrade/study_ledger.conf"
+#define LEDGER_TMP   "/var/upgrade/study_ledger.conf.tmp"
+#define PROFILE_PATH "/var/upgrade/profile.conf"
+#define CARD_PATH    "/tmp/study_card.json"
+#define CARD_TMP     "/tmp/study_card.json.tmp"
+
+typedef struct {
+    char child_name[32];
+    char bot_name[32];
+} StudyProfile;
+
+static void profile_load(StudyProfile *p)
+{
+    snprintf(p->child_name, sizeof(p->child_name), "小宝贝");
+    snprintf(p->bot_name, sizeof(p->bot_name), "小伙伴");
+    FILE *f = fopen(PROFILE_PATH, "r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        char *nl = strpbrk(line, "\r\n");
+        if (nl) *nl = '\0';
+        if (strncmp(line, "child_name=", 11) == 0 && line[11])
+            snprintf(p->child_name, sizeof(p->child_name), "%s", line + 11);
+        else if (strncmp(line, "bot_name=", 9) == 0 && line[9])
+            snprintf(p->bot_name, sizeof(p->bot_name), "%s", line + 9);
+    }
+    fclose(f);
+}
 
 typedef struct {
     const char *ch;
@@ -464,7 +488,9 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
                      char *out, size_t out_sz)
 {
     StudyLedger l;
+    StudyProfile prof;
     ledger_load(&l);
+    profile_load(&prof);
     long ts = (long)time(NULL);
     int mastered_cnt = csv_count(l.mastered);
 
@@ -527,9 +553,9 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
 
         snprintf(out, out_sz,
                  "已在屏幕米字格展示%s汉字「%s」(拼音:%s, 组词:%s, 字理:%s)。"
-                 "当前已掌握%d/%d字, 金星%d颗。请用生动有趣的话教团团认这个字并引导跟读或造句。",
+                 "当前已掌握%d/%d字, 金星%d颗。请用生动有趣的话教%s认这个字并引导跟读或造句。",
                  is_review ? "复习" : "新", pick->ch, pick->pinyin,
-                 pick->words, pick->hint, mastered_cnt, HANZI_BANK_COUNT, l.stars);
+                 pick->words, pick->hint, mastered_cnt, HANZI_BANK_COUNT, l.stars, prof.child_name);
         PLOG_I("STUDY", "hanzi next -> %s (quiz=%d)", pick->ch, quiz);
         return 0;
     }
@@ -551,9 +577,11 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
         } else {
             item = find_in_bank(ch);
         }
+        char def_ht[96];
+        snprintf(def_ht, sizeof(def_ht), "跟着%s一起大声读出来", prof.bot_name);
         const char *use_py = (pinyin && pinyin[0]) ? pinyin : (item ? item->pinyin : "");
         const char *use_wd = (words && words[0]) ? words : (item ? item->words : "");
-        const char *use_ht = (hint && hint[0]) ? hint : (item ? item->hint : "跟着汤圆一起大声读出来");
+        const char *use_ht = (hint && hint[0]) ? hint : (item ? item->hint : def_ht);
 
         char jbuf[1024];
         char e_ch[32], e_py[64], e_wd[160], e_ht[256];
@@ -571,12 +599,12 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
 
         if (quiz) {
             snprintf(out, out_sz,
-                     "已在屏幕出考题「%s」（已隐藏拼音）。请让团团看屏幕大声读出这个字！",
-                     ch);
+                     "已在屏幕出考题「%s」（已隐藏拼音）。请让%s看屏幕大声读出这个字！",
+                     ch, prof.child_name);
         } else {
             snprintf(out, out_sz,
-                     "已在屏幕米字格展示「%s」(拼音:%s, 组词:%s)。请温柔讲解给团团听。",
-                     ch, use_py, use_wd);
+                     "已在屏幕米字格展示「%s」(拼音:%s, 组词:%s)。请温柔讲解给%s听。",
+                     ch, use_py, use_wd, prof.child_name);
         }
         PLOG_I("STUDY", "hanzi show -> %s (quiz=%d)", ch, quiz);
         return 0;
@@ -606,9 +634,9 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
 
         snprintf(out, out_sz,
                  "【请立刻大声读出结果页】太棒啦！掌握了「%s」字，奖励1颗金星，现在累计%d颗金星啦！"
-                 "读完后必须热情问团团：“还要继续学下一个新字吗？”"
-                 "若团团说要/继续，立刻调用 self.study.hanzi(action=\"next\")；若说不要/不玩了，调用 self.study.hanzi(action=\"close\") 退出！",
-                 ch, l.stars);
+                 "读完后必须热情问%s：“还要继续学下一个新字吗？”"
+                 "若%s说要/继续，立刻调用 self.study.hanzi(action=\"next\")；若说不要/不玩了，调用 self.study.hanzi(action=\"close\") 退出！",
+                 ch, l.stars, prof.child_name, prof.child_name);
         PLOG_I("STUDY", "hanzi master -> %s, stars=%d, mastered=%d", ch, l.stars, mastered_cnt);
         return 0;
     }
@@ -619,8 +647,8 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
             ledger_save(&l);
         }
         snprintf(out, out_sz,
-                 "已将「%s」加入待复习本，下次识字优先复习。请温柔鼓励团团没关系，多看两遍就会啦。",
-                 (ch && ch[0]) ? ch : "这个字");
+                 "已将「%s」加入待复习本，下次识字优先复习。请温柔鼓励%s没关系，多看两遍就会啦。",
+                 (ch && ch[0]) ? ch : "这个字", prof.child_name);
         return 0;
     }
 
@@ -650,7 +678,9 @@ int study_brush_exec(const char *action, const char *slot, int seconds,
                      char *out, size_t out_sz)
 {
     StudyLedger l;
+    StudyProfile prof;
     ledger_load(&l);
+    profile_load(&prof);
     long ts = (long)time(NULL);
 
     /* 自动判断早晚刷牙时段（14点前算早刷牙，14点后算晚刷牙） */
@@ -673,8 +703,8 @@ int study_brush_exec(const char *action, const char *slot, int seconds,
         write_card_json(jbuf);
 
         snprintf(out, out_sz,
-                 "已在屏幕开启「%s」%d秒可视化刷牙倒计时！请开心地鼓励团团拿起牙刷，跟着屏幕一起认真刷牙。",
-                 label, dur);
+                 "已在屏幕开启「%s」%d秒可视化刷牙倒计时！请开心地鼓励%s拿起牙刷，跟着屏幕一起认真刷牙。",
+                 label, dur, prof.child_name);
         PLOG_I("STUDY", "brush start -> slot=%s dur=%d", use_slot, dur);
         return 0;
     }
@@ -695,8 +725,8 @@ int study_brush_exec(const char *action, const char *slot, int seconds,
         write_card_json(jbuf);
 
         snprintf(out, out_sz,
-                 "已记录今日%s完成！累计%d颗金星，连续打卡%d天。请夸夸团团牙齿刷得白白亮亮！",
-                 label, l.stars, l.streak);
+                 "已记录今日%s完成！累计%d颗金星，连续打卡%d天。请夸夸%s牙齿刷得白白亮亮！",
+                 label, l.stars, l.streak, prof.child_name);
         PLOG_I("STUDY", "brush done -> slot=%s stars=%d", use_slot, l.stars);
         return 0;
     }
@@ -735,7 +765,9 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
                     char *out, size_t out_sz)
 {
     StudyLedger l;
+    StudyProfile prof;
     ledger_load(&l);
+    profile_load(&prof);
     long ts = (long)time(NULL);
 
     if (action && strcmp(action, "close") == 0) {
@@ -765,8 +797,8 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
         write_card_json(jbuf);
 
         snprintf(out, out_sz,
-                 "已在屏幕展示全新第%d题：%d %c %d = ?（配有彩色十格阵圆点）。请用欢快的语气把这道新题念给团团，引导看屏幕算一算！",
-                 (g_math_cursor % MATH_BANK_COUNT) + 1, a, m->op, b);
+                 "已在屏幕展示全新第%d题：%d %c %d = ?（配有彩色十格阵圆点）。请用欢快的语气把这道新题念给%s，引导看屏幕算一算！",
+                 (g_math_cursor % MATH_BANK_COUNT) + 1, a, m->op, b, prof.child_name);
         PLOG_I("STUDY", "math next -> %d%c%d=%d", a, m->op, b, ans);
         return 0;
     }
@@ -798,9 +830,9 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
 
         snprintf(out, out_sz,
                  "【请立刻大声读出结果页】算对啦！%d %c %d 等于 %d，真聪明，奖励1颗金星，现在累计%d颗金星啦！"
-                 "读完后必须热情问团团：“还要继续挑战下一道数学题吗？”"
-                 "若团团说要/继续，立刻调用 self.study.math(action=\"next\")；若说不要/不玩了，调用 self.study.math(action=\"close\") 退出！",
-                 a, use_op, b, ans, l.stars);
+                 "读完后必须热情问%s：“还要继续挑战下一道数学题吗？”"
+                 "若%s说要/继续，立刻调用 self.study.math(action=\"next\")；若说不要/不玩了，调用 self.study.math(action=\"close\") 退出！",
+                 a, use_op, b, ans, l.stars, prof.child_name, prof.child_name);
         PLOG_I("STUDY", "math correct -> %d%c%d=%d, stars=%d", a, use_op, b, ans, l.stars);
         return 0;
     }
@@ -817,16 +849,16 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
         int borrow = 10 - a;
         int left = b - borrow;
         snprintf(out, out_sz,
-                 "已在屏幕展示 %d+%d 凑十法动画提示：从%d里借%d个给%d凑成10，外面还剩%d个。请温柔引导团团说出 10+%d 等于几！",
-                 a, b, b, borrow, a, left, left);
+                 "已在屏幕展示 %d+%d 凑十法动画提示：从%d里借%d个给%d凑成10，外面还剩%d个。请温柔引导%s说出 10+%d 等于几！",
+                 a, b, b, borrow, a, left, prof.child_name, left);
     } else if (show_hint) {
         snprintf(out, out_sz,
-                 "已在屏幕高亮展示 %d%c%d 的彩色圆点提示，请引导团团数一数圆点得出答案。",
-                 a, use_op, b);
+                 "已在屏幕高亮展示 %d%c%d 的彩色圆点提示，请引导%s数一数圆点得出答案。",
+                 a, use_op, b, prof.child_name);
     } else {
         snprintf(out, out_sz,
-                 "已在屏幕展示数学十格阵卡片：%d %c %d = ?（配有%d个绿珠和%d个橙珠）。请温柔出题让团团看屏幕算一算！",
-                 a, use_op, b, a, b);
+                 "已在屏幕展示数学十格阵卡片：%d %c %d = ?（配有%d个绿珠和%d个橙珠）。请温柔出题让%s看屏幕算一算！",
+                 a, use_op, b, a, b, prof.child_name);
     }
     PLOG_I("STUDY", "math %s -> %d%c%d (hint=%d)", action ? action : "show", a, use_op, b, show_hint);
     return 0;
@@ -909,7 +941,7 @@ static bool load_custom_poem(const char *target_title, CustomPoemBuf *out)
         snprintf(out->title, sizeof(out->title), "%s", parts[0]);
         snprintf(out->author, sizeof(out->author), "%s", parts[1][0] ? parts[1] : "家长定制");
         snprintf(out->lines, sizeof(out->lines), "%s|%s|%s|%s", parts[2], parts[3], parts[4], parts[5]);
-        snprintf(out->meaning, sizeof(out->meaning), "%s", (np >= 7 && parts[6][0]) ? parts[6] : "跟着汤圆一句一句大声背诵吧！");
+        snprintf(out->meaning, sizeof(out->meaning), "%s", (np >= 7 && parts[6][0]) ? parts[6] : "跟着小伙伴一句一句大声背诵吧！");
         fclose(f);
         return true;
     }
@@ -960,7 +992,7 @@ static bool load_custom_poem_at(int target_idx, CustomPoemBuf *out)
             snprintf(out->title, sizeof(out->title), "%s", parts[0]);
             snprintf(out->author, sizeof(out->author), "%s", parts[1][0] ? parts[1] : "家长定制");
             snprintf(out->lines, sizeof(out->lines), "%s|%s|%s|%s", parts[2], parts[3], parts[4], parts[5]);
-            snprintf(out->meaning, sizeof(out->meaning), "%s", (np >= 7 && parts[6][0]) ? parts[6] : "跟着汤圆一句一句大声背诵吧！");
+            snprintf(out->meaning, sizeof(out->meaning), "%s", (np >= 7 && parts[6][0]) ? parts[6] : "跟着小伙伴一句一句大声背诵吧！");
             fclose(f);
             return true;
         }
@@ -975,7 +1007,9 @@ int study_poem_exec(const char *action, const char *title, const char *author,
                     char *out, size_t out_sz)
 {
     StudyLedger l;
+    StudyProfile prof;
     ledger_load(&l);
+    profile_load(&prof);
     long ts = (long)time(NULL);
 
     if (action && strcmp(action, "close") == 0) {
@@ -1007,10 +1041,12 @@ int study_poem_exec(const char *action, const char *title, const char *author,
         }
     }
 
+    char def_mean[96];
+    snprintf(def_mean, sizeof(def_mean), "跟着%s一句一句大声背诵吧！", prof.bot_name);
     const char *use_title = (title && title[0]) ? title : (item ? item->title : "静夜思");
     const char *use_author = (author && author[0]) ? author : (item ? item->author : "古诗");
     const char *use_lines = (lines && lines[0]) ? lines : (item ? item->lines : "");
-    const char *use_mean = (meaning && meaning[0]) ? meaning : (item ? item->meaning : "跟着汤圆一句一句大声背诵吧！");
+    const char *use_mean = (meaning && meaning[0]) ? meaning : (item ? item->meaning : def_mean);
 
     if (action && strcmp(action, "master") == 0) {
         l.stars++;
@@ -1028,9 +1064,9 @@ int study_poem_exec(const char *action, const char *title, const char *author,
 
         snprintf(out, out_sz,
                  "【请立刻大声读出结果页】背得真棒！会背《%s》啦，奖励1颗金星，现在累计%d颗金星啦！"
-                 "读完后必须热情问团团：“还要继续背下一首古诗吗？”"
-                 "若团团说要/继续，立刻调用 self.study.poem(action=\"next\")；若说不要/不玩了，调用 self.study.poem(action=\"close\") 退出！",
-                 use_title, l.stars);
+                 "读完后必须热情问%s：“还要继续背下一首古诗吗？”"
+                 "若%s说要/继续，立刻调用 self.study.poem(action=\"next\")；若说不要/不玩了，调用 self.study.poem(action=\"close\") 退出！",
+                 use_title, l.stars, prof.child_name, prof.child_name);
         PLOG_I("STUDY", "poem master -> %s, stars=%d", use_title, l.stars);
         return 0;
     }
@@ -1053,12 +1089,12 @@ int study_poem_exec(const char *action, const char *title, const char *author,
 
     if (is_quiz) {
         snprintf(out, out_sz,
-                 "已在屏幕开启《%s》接龙翻牌模式（已翻开前%d句，第%d句已遮挡）。全诗：%s。请念出前面已翻开的诗句，让团团接下一句！",
-                 use_title, use_reveal, use_reveal < 4 ? use_reveal + 1 : 4, use_lines);
+                 "已在屏幕开启《%s》接龙翻牌模式（已翻开前%d句，第%d句已遮挡）。全诗：%s。请念出前面已翻开的诗句，让%s接下一句！",
+                 use_title, use_reveal, use_reveal < 4 ? use_reveal + 1 : 4, use_lines, prof.child_name);
     } else {
         snprintf(out, out_sz,
-                 "已在屏幕展示古诗《%s》（%s）：%s。大意：%s。当前高亮第%d句，请温柔领读让团团跟着背！",
-                 use_title, use_author, use_lines, use_mean, use_hl);
+                 "已在屏幕展示古诗《%s》（%s）：%s。大意：%s。当前高亮第%d句，请温柔领读让%s跟着背！",
+                 use_title, use_author, use_lines, use_mean, use_hl, prof.child_name);
     }
     PLOG_I("STUDY", "poem %s -> %s (hl=%d, reveal=%d)", action ? action : "show", use_title, use_hl, use_reveal);
     return 0;

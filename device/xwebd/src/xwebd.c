@@ -2510,11 +2510,12 @@ static int send_all(int fd, const void *buf, size_t len) {
 
 static const char *study_resolve_path(const char *query) {
     if (!query) return NULL;
-    if (strstr(query, "name=ledger")) return "/var/upgrade/study_ledger.conf";
-    if (strstr(query, "name=hanzi"))  return "/mnt/udisk/custom_hanzi.txt";
-    if (strstr(query, "name=poems"))  return "/mnt/udisk/custom_poems.txt";
-    if (strstr(query, "name=alarms")) return "/var/upgrade/alarms.conf";
-    if (strstr(query, "name=wake"))   return "/var/upgrade/wake_word.conf";
+    if (strstr(query, "name=ledger"))  return "/var/upgrade/study_ledger.conf";
+    if (strstr(query, "name=hanzi"))   return "/mnt/udisk/custom_hanzi.txt";
+    if (strstr(query, "name=poems"))   return "/mnt/udisk/custom_poems.txt";
+    if (strstr(query, "name=alarms"))  return "/var/upgrade/alarms.conf";
+    if (strstr(query, "name=wake"))    return "/var/upgrade/wake_word.conf";
+    if (strstr(query, "name=profile")) return "/var/upgrade/profile.conf";
     return NULL;
 }
 
