@@ -193,6 +193,55 @@ static int find_int(const char *json, size_t len, const char *key, int default_v
 }
 
 /**
+ * @brief 将文本安全转义为 JSON 字符串内容（防止双引号/换行破坏 JSON）
+ */
+static size_t mcp_json_escape(const char *src, char *dst, size_t dst_sz)
+{
+    if (!dst || dst_sz == 0)
+        return 0;
+    if (!src)
+    {
+        dst[0] = '\0';
+        return 0;
+    }
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 2 < dst_sz; i++)
+    {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\')
+        {
+            dst[j++] = '\\';
+            dst[j++] = (char)c;
+        }
+        else if (c == '\n')
+        {
+            dst[j++] = '\\';
+            dst[j++] = 'n';
+        }
+        else if (c == '\r')
+        {
+            dst[j++] = '\\';
+            dst[j++] = 'r';
+        }
+        else if (c == '\t')
+        {
+            dst[j++] = '\\';
+            dst[j++] = 't';
+        }
+        else if (c < 0x20)
+        {
+            dst[j++] = ' ';
+        }
+        else
+        {
+            dst[j++] = (char)c;
+        }
+    }
+    dst[j] = '\0';
+    return j;
+}
+
+/**
  * @brief 发送MCP成功响应
  * @param mcp MCP处理器实例指针
  * @param id 请求ID
@@ -203,10 +252,17 @@ static void send_mcp_response(mcp_handler_t *mcp, int64_t id, const char *text)
     if (!mcp->send_json)
         return;
 
-    char json[1024];
+    char escaped[1536];
+    mcp_json_escape(text, escaped, sizeof(escaped));
+
+    char json[2048];
     int n = snprintf(json, sizeof(json),
                      "{\"type\":\"mcp\",\"payload\":{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"%s\"}]}}}",
-                     (long long)id, text);
+                     (long long)id, escaped);
+    if (n <= 0)
+        return;
+    if ((size_t)n >= sizeof(json))
+        n = (int)sizeof(json) - 1;
 
     mcp->send_json(json, n, mcp->user_data);
 }
@@ -223,10 +279,17 @@ static void send_mcp_error(mcp_handler_t *mcp, int64_t id, int code, const char 
     if (!mcp->send_json)
         return;
 
+    char escaped[768];
+    mcp_json_escape(message, escaped, sizeof(escaped));
+
     char json[1024];
     int n = snprintf(json, sizeof(json),
                      "{\"type\":\"mcp\",\"payload\":{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":%d,\"message\":\"%s\"}}}",
-                     (long long)id, code, message);
+                     (long long)id, code, escaped);
+    if (n <= 0)
+        return;
+    if ((size_t)n >= sizeof(json))
+        n = (int)sizeof(json) - 1;
 
     mcp->send_json(json, n, mcp->user_data);
 }
@@ -699,7 +762,25 @@ static int exec_tool(mcp_handler_t *mcp, const char *name, const char *args_json
         {
             time_t target = time(NULL) + (time_t)delay_min * 60;
             struct tm tm_t;
-            localtime_r(&target, &tm_t);
+            FILE *tf = fopen("/tmp/bj_time_offset", "r");
+            if (tf)
+            {
+                long off = 0;
+                if (fscanf(tf, "%ld", &off) == 1)
+                {
+                    time_t bj = target + off;
+                    gmtime_r(&bj, &tm_t);
+                }
+                else
+                {
+                    localtime_r(&target, &tm_t);
+                }
+                fclose(tf);
+            }
+            else
+            {
+                localtime_r(&target, &tm_t);
+            }
             hour = tm_t.tm_hour;
             minute = tm_t.tm_min;
             snprintf(repeat, sizeof(repeat), "once");

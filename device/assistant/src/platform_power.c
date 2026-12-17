@@ -223,6 +223,7 @@ fail_stop:
 static volatile int g_music_playing = 0;
 static volatile int g_music_stop_req = 0;
 static volatile uint32_t g_music_gen = 0;
+static pthread_mutex_t g_mp_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 int platform_music_is_playing(void)
 {
@@ -259,37 +260,44 @@ static void *alarm_ring_thread(void *arg)
                                        : "/usr/local/resource/swf/alarm/alarm_tts.mp3");
     if (mp_api_resolve() == 0 && access(ring_path, R_OK) == 0)
     {
-        char furl[192];
-        snprintf(furl, sizeof(furl), "file://%s", ring_path);
-        void *mp = s_f_open();
-        if (mp)
+        pthread_mutex_lock(&g_mp_mutex);
+        if (!g_music_stop_req && gen == g_music_gen)
         {
-            if (s_f_set(mp, furl) >= 0 && s_f_play(mp) >= 0)
+            char furl[192];
+            snprintf(furl, sizeof(furl), "file://%s", ring_path);
+            void *mp = s_f_open();
+            if (mp)
             {
-                PLOG_I("ALARM", "闹钟完整播放: %s", ring_path);
-                int prev_cur = -1, stagnant = 0;
-                /* 完整播放整首歌（最长支持 6 分钟 = 1440 * 250ms），可随时手动打断 */
-                for (int i = 0; i < 1440 && !g_music_stop_req && gen == g_music_gen; i++)
+                if (s_f_set(mp, furl) >= 0 && s_f_play(mp) >= 0)
                 {
-                    usleep(250 * 1000);
-                    if (g_music_stop_req || gen != g_music_gen)
-                        break;
-                    if (!s_f_cur)
-                        continue;
-                    int cur = s_f_cur(mp);
-                    stagnant = (cur == prev_cur) ? stagnant + 1 : 0;
-                    prev_cur = cur;
-                    if (stagnant >= 8 && (cur > 0 || i >= 20))
-                        break;
+                    PLOG_I("ALARM", "闹钟完整播放: %s", ring_path);
+                    int prev_cur = -1, stagnant = 0;
+                    /* 完整播放整首歌（最长支持 6 分钟 = 1440 * 250ms），可随时手动打断 */
+                    for (int i = 0; i < 1440 && !g_music_stop_req && gen == g_music_gen; i++)
+                    {
+                        usleep(250 * 1000);
+                        if (g_music_stop_req || gen != g_music_gen)
+                            break;
+                        if (!s_f_cur)
+                            continue;
+                        int cur = s_f_cur(mp);
+                        stagnant = (cur == prev_cur) ? stagnant + 1 : 0;
+                        prev_cur = cur;
+                        if (stagnant >= 8 && (cur > 0 || i >= 20))
+                            break;
+                    }
+                    s_f_stop(mp);
                 }
-                s_f_stop(mp);
+                s_f_close(mp);
             }
-            s_f_close(mp);
         }
+        pthread_mutex_unlock(&g_mp_mutex);
     }
-    unlink("/tmp/alarm_active");
     if (gen == g_music_gen)
+    {
+        unlink("/tmp/alarm_active");
         g_music_playing = 0;
+    }
     PLOG_I("ALARM", "闹钟播放结束并自动关闭");
     return NULL;
 }
@@ -983,8 +991,9 @@ static void *music_play_thread(void *arg)
     music_task_ctx_t *ctx = (music_task_ctx_t *)arg;
     g_music_playing = 1;
 
-    /* 1. 原生 HTTP/HTTPS 下载 MP3 到 /mnt/udisk/zb_music.mp3 (NAND闪存, 不占56MB内存!) */
-    const char *song_path = "/mnt/udisk/zb_music.mp3";
+    /* 1. 原生 HTTP/HTTPS 下载 MP3 到 /mnt/udisk/zb_music_<gen>.mp3 (按代次隔离防切歌误删!) */
+    char song_path[64];
+    snprintf(song_path, sizeof(song_path), "/mnt/udisk/zb_music_%u.mp3", ctx->gen);
     size_t dl_bytes = 0;
     PLOG_I("MUSIC", "开始下载歌曲: %s", ctx->title);
     int rc = music_http_download_file(ctx->url, song_path, ctx->gen, &dl_bytes);
@@ -1062,45 +1071,50 @@ static void *music_play_thread(void *arg)
         return NULL;
     }
 
-    /* 4. 通过原生 libmusic_player_api 完整播放 */
+    /* 4. 通过原生 libmusic_player_api 完整播放（串行持锁避免旧线程 close 杀掉新服务） */
     if (mp_api_resolve() == 0)
     {
-        void *mp = s_f_open();
-        if (mp)
+        pthread_mutex_lock(&g_mp_mutex);
+        if (!g_music_stop_req && ctx->gen == g_music_gen)
         {
-            char furl[128];
-            snprintf(furl, sizeof(furl), "file://%s", song_path);
-            if (s_f_set(mp, furl) >= 0 && s_f_play(mp) >= 0)
+            void *mp = s_f_open();
+            if (mp)
             {
-                PLOG_I("MUSIC", "正式起播: %s", ctx->title);
-                int prev_cur = -1;
-                int stagnant = 0;
-                /* 最长支持 10 分钟 (2400 * 250ms) */
-                for (int i = 0; i < 2400 && !g_music_stop_req && ctx->gen == g_music_gen; i++)
+                char furl[128];
+                snprintf(furl, sizeof(furl), "file://%s", song_path);
+                if (s_f_set(mp, furl) >= 0 && s_f_play(mp) >= 0)
                 {
-                    usleep(250 * 1000);
-                    if (g_music_stop_req || ctx->gen != g_music_gen)
-                        break;
-                    if (!s_f_cur)
-                        continue;
-                    int cur = s_f_cur(mp);
-                    stagnant = (cur == prev_cur) ? stagnant + 1 : 0;
-                    prev_cur = cur;
-                    if (stagnant >= 8 && (cur > 0 || i >= 20))
-                        break;
+                    PLOG_I("MUSIC", "正式起播: %s", ctx->title);
+                    int prev_cur = -1;
+                    int stagnant = 0;
+                    /* 最长支持 10 分钟 (2400 * 250ms) */
+                    for (int i = 0; i < 2400 && !g_music_stop_req && ctx->gen == g_music_gen; i++)
+                    {
+                        usleep(250 * 1000);
+                        if (g_music_stop_req || ctx->gen != g_music_gen)
+                            break;
+                        if (!s_f_cur)
+                            continue;
+                        int cur = s_f_cur(mp);
+                        stagnant = (cur == prev_cur) ? stagnant + 1 : 0;
+                        prev_cur = cur;
+                        if (stagnant >= 8 && (cur > 0 || i >= 20))
+                            break;
+                    }
+                    s_f_stop(mp);
                 }
-                s_f_stop(mp);
+                else
+                {
+                    PLOG_W("MUSIC", "mp_set_file/mp_play 失败");
+                }
+                s_f_close(mp);
             }
             else
             {
-                PLOG_W("MUSIC", "mp_set_file/mp_play 失败");
+                PLOG_W("MUSIC", "mp_open 失败");
             }
-            s_f_close(mp);
         }
-        else
-        {
-            PLOG_W("MUSIC", "mp_open 失败");
-        }
+        pthread_mutex_unlock(&g_mp_mutex);
     }
 
     PLOG_I("MUSIC", "播放结束: %s", ctx->title);

@@ -264,9 +264,9 @@ static void csv_add(char *csv, size_t sz, const char *token)
     csv[cur + tlen] = '\0';
 }
 
-static void csv_remove(char *csv, const char *token)
+static void csv_remove(char *csv, size_t csv_sz, const char *token)
 {
-    if (!csv || !csv[0] || !token || !token[0]) return;
+    if (!csv || !csv[0] || !token || !token[0] || csv_sz == 0) return;
     char tmp[2048] = {0};
     size_t tlen = strlen(token);
     const char *p = csv;
@@ -284,7 +284,7 @@ static void csv_remove(char *csv, const char *token)
         if (!comma) break;
         p = comma + 1;
     }
-    snprintf(csv, 512, "%s", tmp);
+    snprintf(csv, csv_sz, "%s", tmp);
 }
 
 static bool csv_first(const char *csv, char *out, size_t out_sz)
@@ -539,7 +539,18 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
             snprintf(out, out_sz, "missing char parameter");
             return -1;
         }
-        const HanziItem *item = find_in_bank(ch);
+        CustomHanziBuf custom_buf;
+        HanziItem custom_item;
+        const HanziItem *item = NULL;
+        if (load_custom_hanzi(ch, "", &custom_buf)) {
+            custom_item.ch = custom_buf.ch;
+            custom_item.pinyin = custom_buf.pinyin;
+            custom_item.words = custom_buf.words;
+            custom_item.hint = custom_buf.hint;
+            item = &custom_item;
+        } else {
+            item = find_in_bank(ch);
+        }
         const char *use_py = (pinyin && pinyin[0]) ? pinyin : (item ? item->pinyin : "");
         const char *use_wd = (words && words[0]) ? words : (item ? item->words : "");
         const char *use_ht = (hint && hint[0]) ? hint : (item ? item->hint : "跟着汤圆一起大声读出来");
@@ -576,9 +587,8 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
             snprintf(out, out_sz, "missing char to master");
             return -1;
         }
-        bool newly = !csv_contains(l.mastered, ch);
         csv_add(l.mastered, sizeof(l.mastered), ch);
-        csv_remove(l.review, ch);
+        csv_remove(l.review, sizeof(l.review), ch);
         l.stars++;
         l.hanzi_today++;
         ledger_touch_checkin(&l);
@@ -907,6 +917,59 @@ static bool load_custom_poem(const char *target_title, CustomPoemBuf *out)
     return false;
 }
 
+/* 统计家长自定义古诗库条数，并支持按索引加载 */
+static int count_custom_poems(void)
+{
+    FILE *f = fopen("/mnt/udisk/custom_poems.txt", "r");
+    if (!f) return 0;
+    int cnt = 0;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        char *nl = strpbrk(line, "\r\n");
+        if (nl) *nl = '\0';
+        if (line[0] == '\0' || line[0] == '#') continue;
+        int bars = 0;
+        for (char *p = line; *p; p++) if (*p == '|') bars++;
+        if (bars >= 5) cnt++;
+    }
+    fclose(f);
+    return cnt;
+}
+
+static bool load_custom_poem_at(int target_idx, CustomPoemBuf *out)
+{
+    if (target_idx < 0) return false;
+    FILE *f = fopen("/mnt/udisk/custom_poems.txt", "r");
+    if (!f) return false;
+    int idx = 0;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        char *nl = strpbrk(line, "\r\n");
+        if (nl) *nl = '\0';
+        if (line[0] == '\0' || line[0] == '#') continue;
+        char *parts[7] = {0};
+        int np = 0;
+        char *p = line;
+        parts[np++] = p;
+        while ((p = strchr(p, '|')) != NULL && np < 7) {
+            *p++ = '\0';
+            parts[np++] = p;
+        }
+        if (np < 6 || !parts[0][0]) continue;
+        if (idx == target_idx) {
+            snprintf(out->title, sizeof(out->title), "%s", parts[0]);
+            snprintf(out->author, sizeof(out->author), "%s", parts[1][0] ? parts[1] : "家长定制");
+            snprintf(out->lines, sizeof(out->lines), "%s|%s|%s|%s", parts[2], parts[3], parts[4], parts[5]);
+            snprintf(out->meaning, sizeof(out->meaning), "%s", (np >= 7 && parts[6][0]) ? parts[6] : "跟着汤圆一句一句大声背诵吧！");
+            fclose(f);
+            return true;
+        }
+        idx++;
+    }
+    fclose(f);
+    return false;
+}
+
 int study_poem_exec(const char *action, const char *title, const char *author,
                     const char *lines, const char *meaning, int highlight, int reveal,
                     char *out, size_t out_sz)
@@ -931,8 +994,17 @@ int study_poem_exec(const char *action, const char *title, const char *author,
     }
     if (!item) item = find_poem_in_bank(title);
     if (!item && (!action || strcmp(action, "next") == 0 || !title || !title[0])) {
-        item = &g_poem_bank[g_poem_cursor % POEM_BANK_COUNT];
+        int custom_cnt = count_custom_poems();
+        int total_pool = custom_cnt + POEM_BANK_COUNT;
+        int idx = g_poem_cursor % total_pool;
         g_poem_cursor++;
+        if (idx < custom_cnt && load_custom_poem_at(idx, &cpbuf)) {
+            cpitem.title = cpbuf.title; cpitem.author = cpbuf.author;
+            cpitem.lines = cpbuf.lines; cpitem.meaning = cpbuf.meaning;
+            item = &cpitem;
+        } else {
+            item = &g_poem_bank[(idx >= custom_cnt ? idx - custom_cnt : idx) % POEM_BANK_COUNT];
+        }
     }
 
     const char *use_title = (title && title[0]) ? title : (item ? item->title : "静夜思");
