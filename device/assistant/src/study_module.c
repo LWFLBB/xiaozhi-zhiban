@@ -742,32 +742,134 @@ int study_brush_exec(const char *action, const char *slot, int seconds,
 }
 
 typedef struct {
-    int a;
-    int b;
-    char op;
-} MathItem;
+typedef struct {
+    char ops[16];
+    int min_num;
+    int max_num;
+} MathCfg;
 
-/* 24 道精选 20 以内凑十法与趣味加减法不重复轮换题库 */
-static const MathItem g_math_bank[] = {
-    {8, 5, '+'}, {9, 4, '+'}, {7, 6, '+'}, {6, 5, '+'},
-    {9, 7, '+'}, {8, 6, '+'}, {7, 5, '+'}, {9, 3, '+'},
-    {8, 4, '+'}, {9, 6, '+'}, {7, 4, '+'}, {6, 6, '+'},
-    {8, 7, '+'}, {9, 5, '+'}, {7, 7, '+'}, {8, 8, '+'},
-    {9, 8, '+'}, {6, 7, '+'}, {12, 4, '-'}, {13, 5, '-'},
-    {11, 3, '-'}, {14, 6, '-'}, {15, 7, '-'}, {10, 4, '-'}
-};
-#define MATH_BANK_COUNT ((int)(sizeof(g_math_bank) / sizeof(g_math_bank[0])))
-static int g_math_cursor = -1;
+static void math_cfg_load(MathCfg *cfg) {
+    strcpy(cfg->ops, "+,-");
+    cfg->min_num = 1;
+    cfg->max_num = 20;
+    FILE *f = fopen("/var/upgrade/math_cfg.conf", "r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char *k = line;
+        char *v = eq + 1;
+        size_t len = strlen(v);
+        while (len > 0 && (v[len - 1] == '\n' || v[len - 1] == '\r' || v[len - 1] == ' ')) v[--len] = '\0';
+        if (strcmp(k, "ops") == 0 && v[0]) {
+            snprintf(cfg->ops, sizeof(cfg->ops), "%s", v);
+        } else if (strcmp(k, "min_num") == 0) {
+            int mn = atoi(v);
+            if (mn >= 0 && mn <= 999) cfg->min_num = mn;
+        } else if (strcmp(k, "max_num") == 0) {
+            int mx = atoi(v);
+            if (mx >= 1 && mx <= 999) cfg->max_num = mx;
+        }
+    }
+    fclose(f);
+    if (cfg->min_num > cfg->max_num) cfg->min_num = cfg->max_num;
+}
+
+static char normalize_math_op(const char *op, char fallback) {
+    if (!op || !op[0]) return fallback;
+    if (op[0] == '+' || op[0] == '-' || op[0] == '*' || op[0] == '/') return op[0];
+    if (strstr(op, "×") || strstr(op, "x") || strstr(op, "X") || strstr(op, "乘")) return '*';
+    if (strstr(op, "÷") || strstr(op, "除")) return '/';
+    return fallback;
+}
+
+static const char *math_op_spoken(char op) {
+    switch (op) {
+        case '-': return "减";
+        case '*': return "乘以";
+        case '/': return "除以";
+        default:  return "加";
+    }
+}
+
+static int math_calc_ans(int a, int b, char op) {
+    switch (op) {
+        case '-': return a - b;
+        case '*': return a * b;
+        case '/': return (b > 0) ? (a / b) : 0;
+        default:  return a + b;
+    }
+}
+
+static unsigned int g_math_rng = 0;
+static int math_rand_range(int lo, int hi) {
+    if (hi <= lo) return lo;
+    if (g_math_rng == 0) g_math_rng = (unsigned int)time(NULL) ^ 0x9E3779B9u;
+    g_math_rng = g_math_rng * 1664525u + 1013904223u;
+    return lo + (int)((g_math_rng >> 8) % (unsigned int)(hi - lo + 1));
+}
+
 static int g_math_last_a = 8, g_math_last_b = 5;
 static char g_math_last_op = '+';
+
+static void math_pick_from_cfg(const MathCfg *cfg, int *oa, int *ob, char *oop) {
+    char avail[4];
+    int navail = 0;
+    if (strchr(cfg->ops, '+')) avail[navail++] = '+';
+    if (strchr(cfg->ops, '-')) avail[navail++] = '-';
+    if (strchr(cfg->ops, '*')) avail[navail++] = '*';
+    if (strchr(cfg->ops, '/')) avail[navail++] = '/';
+    if (navail == 0) { avail[0] = '+'; avail[1] = '-'; navail = 2; }
+
+    int lo = cfg->min_num;
+    int hi = cfg->max_num;
+    if (hi < 1) hi = 1;
+    if (lo > hi) lo = hi;
+
+    for (int tries = 0; tries < 12; tries++) {
+        char op = avail[math_rand_range(0, navail - 1)];
+        int a = 1, b = 1;
+        if (op == '+') {
+            a = math_rand_range(lo, hi);
+            b = math_rand_range(lo, hi);
+        } else if (op == '-') {
+            a = math_rand_range(lo, hi);
+            b = math_rand_range(lo, a);
+        } else if (op == '*') {
+            int mul_hi = (hi > 20) ? 12 : hi;
+            int mul_lo = (lo < 1) ? 1 : ((lo > mul_hi) ? mul_hi : lo);
+            a = math_rand_range(mul_lo, mul_hi);
+            b = math_rand_range(mul_lo, mul_hi);
+        } else { /* '/' 保证整除 */
+            int div_hi = (hi > 20) ? 12 : hi;
+            if (div_hi < 2) div_hi = 2;
+            int q_lo = (lo < 1) ? 1 : ((lo > div_hi) ? 1 : lo);
+            b = math_rand_range(1, div_hi);
+            int max_q = (hi >= b) ? (hi / b) : 1;
+            if (max_q > div_hi) max_q = div_hi;
+            if (max_q < 1) max_q = 1;
+            if (q_lo > max_q) q_lo = 1;
+            int q = math_rand_range(q_lo, max_q);
+            a = b * q;
+        }
+        if (a != g_math_last_a || b != g_math_last_b || op != g_math_last_op || tries == 11) {
+            *oa = a; *ob = b; *oop = op;
+            return;
+        }
+    }
+}
 
 int study_math_exec(const char *action, int a, int b, const char *op, int hint,
                     char *out, size_t out_sz)
 {
     StudyLedger l;
     StudyProfile prof;
+    MathCfg cfg;
     ledger_load(&l);
     profile_load(&prof);
+    math_cfg_load(&cfg);
     long ts = (long)time(NULL);
 
     if (action && strcmp(action, "close") == 0) {
@@ -777,62 +879,69 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
     }
 
     if (!action || !action[0] || strcmp(action, "next") == 0) {
-        if (g_math_cursor < 0) {
-            g_math_cursor = (int)(ts % MATH_BANK_COUNT);
+        char use_op = 0;
+        if (op && op[0]) {
+            use_op = normalize_math_op(op, '+');
         }
-        const MathItem *m = &g_math_bank[g_math_cursor % MATH_BANK_COUNT];
-        g_math_cursor++;
-        a = m->a;
-        b = m->b;
+        if (use_op) {
+            /* 用户明确指定了某类运算（如“出个乘法题”），临时按该运算出题 */
+            MathCfg tmp_cfg = cfg;
+            snprintf(tmp_cfg.ops, sizeof(tmp_cfg.ops), "%c", use_op);
+            math_pick_from_cfg(&tmp_cfg, &a, &b, &use_op);
+        } else {
+            math_pick_from_cfg(&cfg, &a, &b, &use_op);
+        }
         g_math_last_a = a;
         g_math_last_b = b;
-        g_math_last_op = m->op;
-        int ans = (m->op == '+') ? (a + b) : (a - b);
+        g_math_last_op = use_op;
+        int ans = math_calc_ans(a, b, use_op);
 
         char jbuf[512];
         snprintf(jbuf, sizeof(jbuf),
                  "{\"mode\":\"math\",\"ts\":%ld,\"a\":%d,\"b\":%d,\"op\":\"%c\","
                  "\"ans\":%d,\"hint\":0,\"stars\":%d,\"streak\":%d}\n",
-                 ts, a, b, m->op, ans, l.stars, l.streak);
+                 ts, a, b, use_op, ans, l.stars, l.streak);
         write_card_json(jbuf);
 
         snprintf(out, out_sz,
-                 "已在屏幕展示全新第%d题：%d %c %d = ?（配有彩色十格阵圆点）。请用欢快的语气把这道新题念给%s，引导看屏幕算一算！",
-                 (g_math_cursor % MATH_BANK_COUNT) + 1, a, m->op, b, prof.child_name);
-        PLOG_I("STUDY", "math next -> %d%c%d=%d", a, m->op, b, ans);
+                 "已在屏幕展示全新数学题：%d %s %d 等于几？（当前家长设置范围：%d到%d）。请用欢快的语气把这道题念给%s，引导看屏幕算一算！",
+                 a, math_op_spoken(use_op), b, cfg.min_num, cfg.max_num, prof.child_name);
+        PLOG_I("STUDY", "math next -> %d%c%d=%d", a, use_op, b, ans);
         return 0;
     }
 
-    char use_op = (op && op[0] == '-') ? '-' : ((op && op[0] == '+') ? '+' : g_math_last_op);
+    char use_op = normalize_math_op(op, g_math_last_op);
     if (a < 0) a = g_math_last_a;
     if (b < 0) b = g_math_last_b;
-    if (a > 20) a = 20;
-    if (b > 20) b = 20;
+    if (a > 999) a = 999;
+    if (b > 999) b = 999;
     if (use_op == '-' && b > a) {
         int tmp = a; a = b; b = tmp;
     }
+    if (use_op == '/' && b <= 0) b = 1;
     g_math_last_a = a;
     g_math_last_b = b;
     g_math_last_op = use_op;
-    int ans = (use_op == '+') ? (a + b) : (a - b);
+    int ans = math_calc_ans(a, b, use_op);
 
     if (action && strcmp(action, "correct") == 0) {
         l.stars++;
         ledger_touch_checkin(&l);
         ledger_save(&l);
 
+        char disp_op = (use_op == '*') ? 'x' : use_op;
         char jbuf[512];
         snprintf(jbuf, sizeof(jbuf),
                  "{\"mode\":\"reward\",\"ts\":%ld,\"title\":\"算对啦！\","
                  "\"sub\":\"%d %c %d = %d  真聪明 +1 颗金星\",\"stars\":%d,\"streak\":%d}\n",
-                 ts, a, use_op, b, ans, l.stars, l.streak);
+                 ts, a, disp_op, b, ans, l.stars, l.streak);
         write_card_json(jbuf);
 
         snprintf(out, out_sz,
-                 "【请立刻大声读出结果页】算对啦！%d %c %d 等于 %d，真聪明，奖励1颗金星，现在累计%d颗金星啦！"
+                 "【请立刻大声读出结果页】算对啦！%d %s %d 等于 %d，真聪明，奖励1颗金星，现在累计%d颗金星啦！"
                  "读完后必须热情问%s：“还要继续挑战下一道数学题吗？”"
                  "若%s说要/继续，立刻调用 self.study.math(action=\"next\")；若说不要/不玩了，调用 self.study.math(action=\"close\") 退出！",
-                 a, use_op, b, ans, l.stars, prof.child_name, prof.child_name);
+                 a, math_op_spoken(use_op), b, ans, l.stars, prof.child_name, prof.child_name);
         PLOG_I("STUDY", "math correct -> %d%c%d=%d, stars=%d", a, use_op, b, ans, l.stars);
         return 0;
     }
@@ -845,7 +954,7 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
              ts, a, b, use_op, ans, show_hint ? 1 : 0, l.stars, l.streak);
     write_card_json(jbuf);
 
-    if (use_op == '+' && a < 10 && a + b > 10 && show_hint) {
+    if (use_op == '+' && a > 0 && a < 10 && a + b > 10 && b <= 10 && show_hint) {
         int borrow = 10 - a;
         int left = b - borrow;
         snprintf(out, out_sz,
@@ -853,12 +962,12 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
                  a, b, b, borrow, a, left, prof.child_name, left);
     } else if (show_hint) {
         snprintf(out, out_sz,
-                 "已在屏幕高亮展示 %d%c%d 的彩色圆点提示，请引导%s数一数圆点得出答案。",
-                 a, use_op, b, prof.child_name);
+                 "已在屏幕高亮展示 %d %s %d 的解题提示，请用浅显易懂的方式引导%s一步步算出答案。",
+                 a, math_op_spoken(use_op), b, prof.child_name);
     } else {
         snprintf(out, out_sz,
-                 "已在屏幕展示数学十格阵卡片：%d %c %d = ?（配有%d个绿珠和%d个橙珠）。请温柔出题让%s看屏幕算一算！",
-                 a, use_op, b, a, b, prof.child_name);
+                 "已在屏幕展示数学卡片：%d %s %d 等于几？请温柔出题让%s看屏幕算一算！",
+                 a, math_op_spoken(use_op), b, prof.child_name);
     }
     PLOG_I("STUDY", "math %s -> %d%c%d (hint=%d)", action ? action : "show", a, use_op, b, show_hint);
     return 0;
