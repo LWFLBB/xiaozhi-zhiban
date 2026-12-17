@@ -2712,6 +2712,26 @@ static int handle_study_brush_bg(int client_fd, int content_length,
 
 static int handle_study_clock_bg(int client_fd, const char *method, const char *query,
                                  int content_length, const char *body_read, int body_read_len) {
+    if (strcmp(method, "GET") == 0) {
+        FILE *f = fopen("/mnt/udisk/clock_bg.rgb565", "rb");
+        if (!f) return send_error(client_fd, 404, "No clock wallpaper");
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        char hdr[256];
+        int hlen = snprintf(hdr, sizeof(hdr),
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+                            "Cache-Control: no-cache\r\nContent-Length: %ld\r\nConnection: close\r\n\r\n", sz);
+        if (send_all(client_fd, hdr, (size_t)hlen) == 0) {
+            char buf[4096];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+                if (send_all(client_fd, buf, n) != 0) break;
+            }
+        }
+        fclose(f);
+        return 0;
+    }
     if (strcmp(method, "DELETE") == 0 || (query && strstr(query, "clear=1"))) {
         unlink("/mnt/udisk/clock_bg.rgb565");
         sync();
