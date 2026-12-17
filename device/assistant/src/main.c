@@ -2069,9 +2069,15 @@ static void on_state_changed(xiaozhi_state_t from, xiaozhi_state_t to, void *use
                (unsigned long long)(get_time_ms() - app->session_start_ms));
         watchdog_set_timeout(&app->watchdog, WD_TIMEOUT_ACTIVE);
         display_ctrl_set_session(1);          /* 会话域息屏管理开始计时 */
+        int study_wake_only = (app->pending_study_prompt[0] != '\0');
         if (protocol_handler_is_connected(&app->proto))
         {
-            if (app->listening_mode == LISTENING_MODE_REALTIME && from == kStateSpeaking)
+            if (study_wake_only)
+            {
+                protocol_handler_send_wake_text(&app->proto, app->pending_study_prompt);
+                app->pending_study_prompt[0] = '\0';
+            }
+            else if (app->listening_mode == LISTENING_MODE_REALTIME && from == kStateSpeaking)
             {
                 PLOG_I("STATE", "Realtime模式: Speaking→Listening, 跳过重复start_listening");
             }
@@ -2080,15 +2086,15 @@ static void on_state_changed(xiaozhi_state_t from, xiaozhi_state_t to, void *use
                 protocol_handler_send_start_listening(&app->proto,
                     app->listening_mode == LISTENING_MODE_REALTIME ? "realtime" : "auto");
             }
-            if (app->pending_study_prompt[0])
-            {
-                protocol_handler_send_wake_text(&app->proto, app->pending_study_prompt);
-                app->pending_study_prompt[0] = '\0';
-            }
         }
         if (app->recorder_initialized)
         {
-            if (app->recorder_mod.precache.active)
+            if (study_wake_only)
+            {
+                audio_precache_stop(&app->recorder_mod.precache);
+                audio_recorder_module_stop_sending(&app->recorder_mod);
+            }
+            else if (app->recorder_mod.precache.active)
             {
                 audio_recorder_module_start_sending(&app->recorder_mod);
                 if (protocol_handler_is_connected(&app->proto))
@@ -2361,11 +2367,14 @@ static void process_pending_wakeup(app_context_t *app)
             /* abort 网络在途期间云端可能已开新 TTS 流(用户实录: 字幕有新回复
              * 但音频被 abort 掐断). abort 后重发 listen start 令服务器明确回到
              * 监听态, 新语音/新回复链路即刻重建, 避免竞态误伤. */
-            protocol_handler_send_start_listening(&app->proto,
-                app->listening_mode == LISTENING_MODE_REALTIME ? "realtime" : "auto");
+            if (!app->pending_study_prompt[0])
+            {
+                protocol_handler_send_start_listening(&app->proto,
+                    app->listening_mode == LISTENING_MODE_REALTIME ? "realtime" : "auto");
+            }
         }
         broadcast_sair_awake(app->pending_wakeup_type);
-        if (app->recorder_initialized && app->precache_enabled
+        if (!app->pending_study_prompt[0] && app->recorder_initialized && app->precache_enabled
             && app->listening_mode != LISTENING_MODE_REALTIME)
         {
             audio_precache_start(&app->recorder_mod.precache);
@@ -3318,9 +3327,11 @@ int main(int argc, char *argv[])
             else if (cur == kStateListening && app->pending_study_prompt[0] &&
                      protocol_handler_is_connected(&app->proto))
             {
+                if (app->recorder_initialized)
+                {
+                    audio_recorder_module_stop_sending(&app->recorder_mod);
+                }
                 protocol_handler_send_abort(&app->proto, "study_cast");
-                protocol_handler_send_start_listening(&app->proto,
-                    app->listening_mode == LISTENING_MODE_REALTIME ? "realtime" : "auto");
                 protocol_handler_send_wake_text(&app->proto, app->pending_study_prompt);
                 app->pending_study_prompt[0] = '\0';
             }
