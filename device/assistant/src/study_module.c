@@ -742,7 +742,6 @@ int study_brush_exec(const char *action, const char *slot, int seconds,
 }
 
 typedef struct {
-typedef struct {
     char ops[16];
     int min_num;
     int max_num;
