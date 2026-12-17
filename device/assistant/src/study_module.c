@@ -916,7 +916,42 @@ typedef struct {
     char meaning[192];
 } CustomPoemBuf;
 
-/* 从家长工作台自定义古诗库 (/mnt/udisk/custom_poems.txt: 诗名|作者|句1|句2|句3|句4|意境) 查找 */
+/* 解析单行自定义古诗：兼容新版 TAB 分列（诗名\t作者\t句1|句2|...\t意境，任意句数）与旧版 | 分列 */
+static bool parse_custom_poem_line(char *line, CustomPoemBuf *out)
+{
+    if (strchr(line, '\t')) {
+        char *parts[4] = {0};
+        int np = 0;
+        char *p = line;
+        parts[np++] = p;
+        while ((p = strchr(p, '\t')) != NULL && np < 4) {
+            *p++ = '\0';
+            parts[np++] = p;
+        }
+        if (np < 3 || !parts[0][0] || !parts[2][0]) return false;
+        snprintf(out->title, sizeof(out->title), "%s", parts[0]);
+        snprintf(out->author, sizeof(out->author), "%s", parts[1][0] ? parts[1] : "家长定制");
+        snprintf(out->lines, sizeof(out->lines), "%s", parts[2]);
+        snprintf(out->meaning, sizeof(out->meaning), "%s", (np >= 4 && parts[3][0]) ? parts[3] : "跟着小伙伴一句一句大声背诵吧！");
+        return true;
+    }
+    char *parts[7] = {0};
+    int np = 0;
+    char *p = line;
+    parts[np++] = p;
+    while ((p = strchr(p, '|')) != NULL && np < 7) {
+        *p++ = '\0';
+        parts[np++] = p;
+    }
+    if (np < 6 || !parts[0][0]) return false;
+    snprintf(out->title, sizeof(out->title), "%s", parts[0]);
+    snprintf(out->author, sizeof(out->author), "%s", parts[1][0] ? parts[1] : "家长定制");
+    snprintf(out->lines, sizeof(out->lines), "%s|%s|%s|%s", parts[2], parts[3], parts[4], parts[5]);
+    snprintf(out->meaning, sizeof(out->meaning), "%s", (np >= 7 && parts[6][0]) ? parts[6] : "跟着小伙伴一句一句大声背诵吧！");
+    return true;
+}
+
+/* 从家长工作台自定义古诗库 (/mnt/udisk/custom_poems.txt) 查找 */
 static bool load_custom_poem(const char *target_title, CustomPoemBuf *out)
 {
     FILE *f = fopen("/mnt/udisk/custom_poems.txt", "r");
@@ -926,22 +961,12 @@ static bool load_custom_poem(const char *target_title, CustomPoemBuf *out)
         char *nl = strpbrk(line, "\r\n");
         if (nl) *nl = '\0';
         if (line[0] == '\0' || line[0] == '#') continue;
-        char *parts[7] = {0};
-        int np = 0;
-        char *p = line;
-        parts[np++] = p;
-        while ((p = strchr(p, '|')) != NULL && np < 7) {
-            *p++ = '\0';
-            parts[np++] = p;
-        }
-        if (np < 6 || !parts[0][0]) continue;
+        CustomPoemBuf tmp;
+        if (!parse_custom_poem_line(line, &tmp)) continue;
         if (target_title && target_title[0]) {
-            if (!strstr(parts[0], target_title) && !strstr(target_title, parts[0])) continue;
+            if (!strstr(tmp.title, target_title) && !strstr(target_title, tmp.title)) continue;
         }
-        snprintf(out->title, sizeof(out->title), "%s", parts[0]);
-        snprintf(out->author, sizeof(out->author), "%s", parts[1][0] ? parts[1] : "家长定制");
-        snprintf(out->lines, sizeof(out->lines), "%s|%s|%s|%s", parts[2], parts[3], parts[4], parts[5]);
-        snprintf(out->meaning, sizeof(out->meaning), "%s", (np >= 7 && parts[6][0]) ? parts[6] : "跟着小伙伴一句一句大声背诵吧！");
+        *out = tmp;
         fclose(f);
         return true;
     }
@@ -960,9 +985,8 @@ static int count_custom_poems(void)
         char *nl = strpbrk(line, "\r\n");
         if (nl) *nl = '\0';
         if (line[0] == '\0' || line[0] == '#') continue;
-        int bars = 0;
-        for (char *p = line; *p; p++) if (*p == '|') bars++;
-        if (bars >= 5) cnt++;
+        CustomPoemBuf tmp;
+        if (parse_custom_poem_line(line, &tmp)) cnt++;
     }
     fclose(f);
     return cnt;
@@ -979,20 +1003,10 @@ static bool load_custom_poem_at(int target_idx, CustomPoemBuf *out)
         char *nl = strpbrk(line, "\r\n");
         if (nl) *nl = '\0';
         if (line[0] == '\0' || line[0] == '#') continue;
-        char *parts[7] = {0};
-        int np = 0;
-        char *p = line;
-        parts[np++] = p;
-        while ((p = strchr(p, '|')) != NULL && np < 7) {
-            *p++ = '\0';
-            parts[np++] = p;
-        }
-        if (np < 6 || !parts[0][0]) continue;
+        CustomPoemBuf tmp;
+        if (!parse_custom_poem_line(line, &tmp)) continue;
         if (idx == target_idx) {
-            snprintf(out->title, sizeof(out->title), "%s", parts[0]);
-            snprintf(out->author, sizeof(out->author), "%s", parts[1][0] ? parts[1] : "家长定制");
-            snprintf(out->lines, sizeof(out->lines), "%s|%s|%s|%s", parts[2], parts[3], parts[4], parts[5]);
-            snprintf(out->meaning, sizeof(out->meaning), "%s", (np >= 7 && parts[6][0]) ? parts[6] : "跟着小伙伴一句一句大声背诵吧！");
+            *out = tmp;
             fclose(f);
             return true;
         }
