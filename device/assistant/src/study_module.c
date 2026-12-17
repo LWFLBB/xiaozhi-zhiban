@@ -1020,9 +1020,112 @@ static const PoemItem *find_poem_in_bank(const char *title)
 typedef struct {
     char title[64];
     char author[64];
-    char lines[320];
-    char meaning[192];
+    char lines[512];
+    char meaning[256];
 } CustomPoemBuf;
+
+static void poem_cfg_load(char *grade, size_t grade_sz)
+{
+    snprintf(grade, grade_sz, "all");
+    FILE *f = fopen("/var/upgrade/poem_cfg.conf", "r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "grade=", 6) == 0) {
+            char *v = line + 6;
+            size_t len = strlen(v);
+            while (len > 0 && (v[len - 1] == '\n' || v[len - 1] == '\r' || v[len - 1] == ' ')) v[--len] = '\0';
+            if (strcmp(v, "primary") == 0 || strcmp(v, "middle") == 0 || strcmp(v, "high") == 0 || strcmp(v, "all") == 0) {
+                snprintf(grade, grade_sz, "%s", v);
+            }
+        }
+    }
+    fclose(f);
+}
+
+static bool parse_ext_bank_line(char *line, const char *grade_filter, CustomPoemBuf *out)
+{
+    char *parts[5] = {0};
+    int np = 0;
+    char *p = line;
+    parts[np++] = p;
+    while ((p = strchr(p, '\t')) != NULL && np < 5) {
+        *p++ = '\0';
+        parts[np++] = p;
+    }
+    if (np < 4 || !parts[1][0] || !parts[3][0]) return false;
+    if (grade_filter && grade_filter[0] && strcmp(grade_filter, "all") != 0) {
+        if (strcmp(parts[0], grade_filter) != 0) return false;
+    }
+    snprintf(out->title, sizeof(out->title), "%s", parts[1]);
+    snprintf(out->author, sizeof(out->author), "%s", parts[2][0] ? parts[2] : "经典古诗文");
+    snprintf(out->lines, sizeof(out->lines), "%s", parts[3]);
+    snprintf(out->meaning, sizeof(out->meaning), "%s", (np >= 5 && parts[4][0]) ? parts[4] : "跟着小伙伴一句一句大声诵读吧！");
+    return true;
+}
+
+static bool find_poem_in_ext_bank(const char *target_title, CustomPoemBuf *out)
+{
+    if (!target_title || !target_title[0]) return false;
+    FILE *f = fopen("/mnt/udisk/poem_bank.txt", "r");
+    if (!f) return false;
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        char *nl = strpbrk(line, "\r\n");
+        if (nl) *nl = '\0';
+        if (line[0] == '\0' || line[0] == '#') continue;
+        CustomPoemBuf tmp;
+        if (!parse_ext_bank_line(line, "all", &tmp)) continue;
+        if (strstr(tmp.title, target_title) || strstr(target_title, tmp.title)) {
+            *out = tmp;
+            fclose(f);
+            return true;
+        }
+    }
+    fclose(f);
+    return false;
+}
+
+static int count_ext_poems(const char *grade_filter)
+{
+    FILE *f = fopen("/mnt/udisk/poem_bank.txt", "r");
+    if (!f) return 0;
+    int cnt = 0;
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        char *nl = strpbrk(line, "\r\n");
+        if (nl) *nl = '\0';
+        if (line[0] == '\0' || line[0] == '#') continue;
+        CustomPoemBuf tmp;
+        if (parse_ext_bank_line(line, grade_filter, &tmp)) cnt++;
+    }
+    fclose(f);
+    return cnt;
+}
+
+static bool load_ext_poem_at(const char *grade_filter, int target_idx, CustomPoemBuf *out)
+{
+    if (target_idx < 0) return false;
+    FILE *f = fopen("/mnt/udisk/poem_bank.txt", "r");
+    if (!f) return false;
+    int idx = 0;
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        char *nl = strpbrk(line, "\r\n");
+        if (nl) *nl = '\0';
+        if (line[0] == '\0' || line[0] == '#') continue;
+        CustomPoemBuf tmp;
+        if (!parse_ext_bank_line(line, grade_filter, &tmp)) continue;
+        if (idx == target_idx) {
+            *out = tmp;
+            fclose(f);
+            return true;
+        }
+        idx++;
+    }
+    fclose(f);
+    return false;
+}
 
 /* 解析单行自定义古诗：兼容新版 TAB 分列（诗名\t作者\t句1|句2|...\t意境，任意句数）与旧版 | 分列 */
 static bool parse_custom_poem_line(char *line, CustomPoemBuf *out)
@@ -1143,7 +1246,15 @@ int study_poem_exec(const char *action, const char *title, const char *author,
     CustomPoemBuf cpbuf;
     PoemItem cpitem;
     const PoemItem *item = NULL;
+    char grade_filter[16];
+    poem_cfg_load(grade_filter, sizeof(grade_filter));
+
     if (title && title[0] && load_custom_poem(title, &cpbuf)) {
+        cpitem.title = cpbuf.title; cpitem.author = cpbuf.author;
+        cpitem.lines = cpbuf.lines; cpitem.meaning = cpbuf.meaning;
+        item = &cpitem;
+    }
+    if (!item && title && title[0] && find_poem_in_ext_bank(title, &cpbuf)) {
         cpitem.title = cpbuf.title; cpitem.author = cpbuf.author;
         cpitem.lines = cpbuf.lines; cpitem.meaning = cpbuf.meaning;
         item = &cpitem;
@@ -1151,10 +1262,16 @@ int study_poem_exec(const char *action, const char *title, const char *author,
     if (!item) item = find_poem_in_bank(title);
     if (!item && (!action || strcmp(action, "next") == 0 || !title || !title[0])) {
         int custom_cnt = count_custom_poems();
-        int total_pool = custom_cnt + POEM_BANK_COUNT;
+        int ext_cnt = count_ext_poems(grade_filter);
+        int bank_cnt = (ext_cnt > 0) ? ext_cnt : POEM_BANK_COUNT;
+        int total_pool = custom_cnt + bank_cnt;
         int idx = g_poem_cursor % total_pool;
         g_poem_cursor++;
         if (idx < custom_cnt && load_custom_poem_at(idx, &cpbuf)) {
+            cpitem.title = cpbuf.title; cpitem.author = cpbuf.author;
+            cpitem.lines = cpbuf.lines; cpitem.meaning = cpbuf.meaning;
+            item = &cpitem;
+        } else if (ext_cnt > 0 && load_ext_poem_at(grade_filter, idx >= custom_cnt ? idx - custom_cnt : idx, &cpbuf)) {
             cpitem.title = cpbuf.title; cpitem.author = cpbuf.author;
             cpitem.lines = cpbuf.lines; cpitem.meaning = cpbuf.meaning;
             item = &cpitem;
@@ -1193,12 +1310,18 @@ int study_poem_exec(const char *action, const char *title, const char *author,
         return 0;
     }
 
-    int is_quiz = (action && strcmp(action, "quiz") == 0) || (reveal >= 0 && reveal < 4);
-    int use_reveal = is_quiz ? (reveal >= 0 ? reveal : 1) : 4;
-    int use_hl = (highlight >= 1 && highlight <= 4) ? highlight : (is_quiz ? (use_reveal < 4 ? use_reveal + 1 : 4) : 1);
+    int line_cnt = 1;
+    for (const char *p = use_lines; *p; p++) {
+        if (*p == '|') line_cnt++;
+    }
+    if (line_cnt > 8) line_cnt = 8;
 
-    char jbuf[1280];
-    char e_t[64], e_a[64], e_l[384], e_m[256];
+    int is_quiz = (action && strcmp(action, "quiz") == 0) || (reveal >= 0 && reveal < line_cnt);
+    int use_reveal = is_quiz ? (reveal >= 0 ? reveal : 1) : line_cnt;
+    int use_hl = (highlight >= 1 && highlight <= line_cnt) ? highlight : (is_quiz ? (use_reveal < line_cnt ? use_reveal + 1 : line_cnt) : 1);
+
+    char jbuf[1536];
+    char e_t[64], e_a[64], e_l[560], e_m[256];
     json_escape(use_title, e_t, sizeof(e_t));
     json_escape(use_author, e_a, sizeof(e_a));
     json_escape(use_lines, e_l, sizeof(e_l));
