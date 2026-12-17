@@ -2643,11 +2643,13 @@ static int handle_study_preview(int client_fd, const char *body, int body_len) {
     return send_json(client_fd, 200, "{\"ok\":true}");
 }
 
-static int handle_study_brush_bg(int client_fd, int content_length,
-                                 const char *body_read, int body_read_len) {
+static int handle_study_rgb565_upload(int client_fd, const char *target_path,
+                                      int content_length, const char *body_read, int body_read_len) {
     if (content_length != 800 * 480 * 2)
         return send_error(client_fd, 400, "Invalid image size (expect 768000 bytes)");
-    int fd = open("/mnt/udisk/brush_bg.rgb565.tmp", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    char tmp_path[256];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target_path);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return send_error(client_fd, 500, "Cannot open udisk");
     char fbuf[4096];
     int total = 0;
@@ -2671,7 +2673,7 @@ static int handle_study_brush_bg(int client_fd, int content_length,
         if (n > 0) {
             if (write(fd, fbuf, (size_t)n) != n) {
                 close(fd);
-                unlink("/mnt/udisk/brush_bg.rgb565.tmp");
+                unlink(tmp_path);
                 return send_error(client_fd, 500, "Write failed");
             }
             total += n;
@@ -2680,14 +2682,34 @@ static int handle_study_brush_bg(int client_fd, int content_length,
     fsync(fd);
     close(fd);
     if (total != content_length) {
-        unlink("/mnt/udisk/brush_bg.rgb565.tmp");
+        unlink(tmp_path);
         return send_error(client_fd, 400, "Incomplete upload");
     }
-    rename("/mnt/udisk/brush_bg.rgb565.tmp", "/mnt/udisk/brush_bg.rgb565");
+    rename(tmp_path, target_path);
     sync();
     char resp[128];
     snprintf(resp, sizeof(resp), "{\"ok\":true,\"size\":%d}", total);
     return send_json(client_fd, 200, resp);
+}
+
+static int handle_study_brush_bg(int client_fd, int content_length,
+                                 const char *body_read, int body_read_len) {
+    return handle_study_rgb565_upload(client_fd, "/mnt/udisk/brush_bg.rgb565",
+                                      content_length, body_read, body_read_len);
+}
+
+static int handle_study_clock_bg(int client_fd, const char *method, const char *query,
+                                 int content_length, const char *body_read, int body_read_len) {
+    if (strcmp(method, "DELETE") == 0 || (query && strstr(query, "clear=1"))) {
+        unlink("/mnt/udisk/clock_bg.rgb565");
+        sync();
+        return send_json(client_fd, 200, "{\"ok\":true,\"cleared\":true}");
+    }
+    if (strcmp(method, "POST") == 0) {
+        return handle_study_rgb565_upload(client_fd, "/mnt/udisk/clock_bg.rgb565",
+                                          content_length, body_read, body_read_len);
+    }
+    return send_error(client_fd, 405, "Method not allowed");
 }
 
 static int handle_request(int client_fd) {
@@ -2780,6 +2802,8 @@ static int handle_request(int client_fd) {
         return handle_study_preview(client_fd, body, body_received);
     if (strcmp(method, "POST") == 0 && strcmp(path, "/api/study/brush_bg") == 0)
         return handle_study_brush_bg(client_fd, content_length, body, body_received);
+    if (strcmp(path, "/api/study/clock_bg") == 0)
+        return handle_study_clock_bg(client_fd, method, query, content_length, body, body_received);
 
     /* 上传路由(特殊处理，需要额外参数) */
     if (strcmp(method, "POST") == 0) {
