@@ -1357,6 +1357,10 @@ static void on_proto_json(const char *json, size_t len, void *user_data)
         if (app->mcp_initialized)
         {
             mcp_handler_process_message(&app->mcp, json, len);
+            if (strstr(json, "\"tools/list\"") != NULL)
+            {
+                app->mcp_tools_ready = 1;
+            }
         }
         else
         {
@@ -2054,6 +2058,7 @@ static void on_state_changed(xiaozhi_state_t from, xiaozhi_state_t to, void *use
         }
 
         /* 启动连接线程 */
+        app->mcp_tools_ready = 0;
         app->connecting = 1;
         app->connect_thread_active = 1;
         {
@@ -2074,8 +2079,11 @@ static void on_state_changed(xiaozhi_state_t from, xiaozhi_state_t to, void *use
         {
             if (study_wake_only)
             {
-                protocol_handler_send_wake_text(&app->proto, app->pending_study_prompt);
-                app->pending_study_prompt[0] = '\0';
+                if (app->mcp_tools_ready)
+                {
+                    protocol_handler_send_wake_text(&app->proto, app->pending_study_prompt);
+                    app->pending_study_prompt[0] = '\0';
+                }
             }
             else if (app->listening_mode == LISTENING_MODE_REALTIME && from == kStateSpeaking)
             {
@@ -3335,6 +3343,15 @@ int main(int argc, char *argv[])
                 protocol_handler_send_wake_text(&app->proto, app->pending_study_prompt);
                 app->pending_study_prompt[0] = '\0';
             }
+        }
+
+        /* MCP tools/list 就绪后补发挂起的学习引导词 */
+        if (app->pending_study_prompt[0] && app->mcp_tools_ready &&
+            state_machine_get_state(&app->sm) == kStateListening &&
+            protocol_handler_is_connected(&app->proto))
+        {
+            protocol_handler_send_wake_text(&app->proto, app->pending_study_prompt);
+            app->pending_study_prompt[0] = '\0';
         }
 
         /* 清理完成后转换到Idle */
