@@ -1452,6 +1452,37 @@ static int find_next_audio_in_dir(const char *cur_path, char *next_path, size_t 
     return 0;
 }
 
+static int find_prev_audio_in_dir(const char *cur_path, char *prev_path, size_t prev_sz)
+{
+    const char *sl = strrchr(cur_path, '/');
+    if (!sl || sl == cur_path) return -1;
+    char dir[256];
+    size_t dlen = (size_t)(sl - cur_path);
+    if (dlen >= sizeof(dir)) dlen = sizeof(dir) - 1;
+    memcpy(dir, cur_path, dlen);
+    dir[dlen] = '\0';
+    const char *cur_base = sl + 1;
+
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    char last_name[160] = {0};
+    char best_prev[160] = {0};
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (!is_audio_file_name(ent->d_name)) continue;
+        if (!last_name[0] || strcmp(ent->d_name, last_name) > 0)
+            snprintf(last_name, sizeof(last_name), "%s", ent->d_name);
+        if (strcmp(ent->d_name, cur_base) < 0 &&
+            (!best_prev[0] || strcmp(ent->d_name, best_prev) > 0))
+            snprintf(best_prev, sizeof(best_prev), "%s", ent->d_name);
+    }
+    closedir(d);
+    const char *pick = best_prev[0] ? best_prev : last_name;
+    if (!pick[0]) return -1;
+    snprintf(prev_path, prev_sz, "%s/%s", dir, pick);
+    return 0;
+}
+
 typedef struct {
     uint32_t gen;
     char path[384];
@@ -1612,6 +1643,20 @@ int platform_music_play_local_next(char *out_name, size_t out_sz)
     const char *sl = strrchr(next_path, '/');
     if (out_name && out_sz) snprintf(out_name, out_sz, "%s", sl ? (sl + 1) : next_path);
     return platform_music_play_local(next_path);
+}
+
+int platform_music_play_local_prev(char *out_name, size_t out_sz)
+{
+    if (!g_local_cur_path[0]) {
+        return platform_music_play_local_auto("", out_name, out_sz);
+    }
+    char prev_path[384];
+    if (find_prev_audio_in_dir(g_local_cur_path, prev_path, sizeof(prev_path)) != 0) {
+        return platform_music_play_local_auto("", out_name, out_sz);
+    }
+    const char *sl = strrchr(prev_path, '/');
+    if (out_name && out_sz) snprintf(out_name, out_sz, "%s", sl ? (sl + 1) : prev_path);
+    return platform_music_play_local(prev_path);
 }
 
 /* ---- 优雅关机 ---- */
