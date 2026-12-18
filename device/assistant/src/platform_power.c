@@ -1457,6 +1457,8 @@ typedef struct {
     char path[384];
 } local_music_ctx_t;
 
+static char g_local_cur_path[384] = {0};
+
 static void *local_music_thread(void *arg)
 {
     local_music_ctx_t *ctx = (local_music_ctx_t *)arg;
@@ -1475,6 +1477,7 @@ static void *local_music_thread(void *arg)
                 char furl[420];
                 snprintf(furl, sizeof(furl), "file://%s", cur_path);
                 if (s_f_set(mp, furl) >= 0 && s_f_play(mp) >= 0) {
+                    snprintf(g_local_cur_path, sizeof(g_local_cur_path), "%s", cur_path);
                     PLOG_I("MUSIC", "本地起播: %s", cur_path);
                     int prev_cur = -1, stagnant = 0;
                     for (int i = 0; i < 3600 && !g_music_stop_req && gen == g_music_gen; i++) {
@@ -1595,6 +1598,20 @@ int platform_music_play_local_auto(const char *keyword, char *out_name, size_t o
     if (!first_match[0]) return -1;
     if (out_name && out_sz) snprintf(out_name, out_sz, "%s", first_name);
     return platform_music_play_local(first_match);
+}
+
+int platform_music_play_local_next(char *out_name, size_t out_sz)
+{
+    if (!g_local_cur_path[0]) {
+        return platform_music_play_local_auto("", out_name, out_sz);
+    }
+    char next_path[384];
+    if (find_next_audio_in_dir(g_local_cur_path, next_path, sizeof(next_path)) != 0) {
+        return platform_music_play_local_auto("", out_name, out_sz);
+    }
+    const char *sl = strrchr(next_path, '/');
+    if (out_name && out_sz) snprintf(out_name, out_sz, "%s", sl ? (sl + 1) : next_path);
+    return platform_music_play_local(next_path);
 }
 
 /* ---- 优雅关机 ---- */

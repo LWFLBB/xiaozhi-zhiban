@@ -753,6 +753,16 @@ static int exec_tool(mcp_handler_t *mcp, const char *name, const char *args_json
             snprintf(result, result_size, "已停止本地音乐播放。");
             return 0;
         }
+        if (strcmp(action, "next") == 0) {
+            char picked[128] = {0};
+            extern int platform_music_play_local_next(char *out_name, size_t out_sz);
+            if (platform_music_play_local_next(picked, sizeof(picked)) == 0) {
+                snprintf(result, result_size, "已切换到下一首本地音乐：%s。", picked);
+                return 0;
+            }
+            snprintf(result, result_size, "未在TF卡或机身music目录找到音频文件。");
+            return 0;
+        }
         char picked[128] = {0};
         extern int platform_music_play_local_auto(const char *kw, char *out_name, size_t out_sz);
         if (platform_music_play_local_auto(keyword, picked, sizeof(picked)) == 0) {
@@ -1100,7 +1110,7 @@ void mcp_handler_process_message(mcp_handler_t *mcp, const char *json, size_t le
                                  "{\"name\":\"self.screen_on_now\",\"description\":\"Turn screen on. 亮屏/打开屏幕\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
                                  "{\"name\":\"self.limit_info\",\"description\":\"Today's usage time. 今天用了多久\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
                                  "{\"name\":\"self.reboot\",\"description\":\"Restart device (ONLY for 重启).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"audience\":[\"user\"]}},"
-                                 "{\"name\":\"self.local_music\",\"description\":\"Play MP3/audio files from TF card (/mnt/card) or local storage. 播放TF卡音乐/放本地歌/本地音乐/停止本地音乐\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"play or stop\"},\"keyword\":{\"type\":\"string\",\"description\":\"Optional filename keyword\"}},\"required\":[\"action\"]}},"
+                                 "{\"name\":\"self.local_music\",\"description\":\"Play/next/stop MP3/audio files from TF card (/mnt/card) or local storage. 播放TF卡音乐/放本地歌/下一首本地音乐/停止本地音乐\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"play, next, or stop\"},\"keyword\":{\"type\":\"string\",\"description\":\"Optional filename keyword\"}},\"required\":[\"action\"]}},"
                                  "{\"name\":\"self.poweroff\",\"description\":\"Shut down device (关机/不玩了).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"audience\":[\"user\"]}}"
                                  "]}}}",
                                  (long long)id);
