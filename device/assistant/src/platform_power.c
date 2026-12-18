@@ -265,9 +265,11 @@ static void *alarm_ring_thread(void *arg)
     }
     const char *ring_path = (custom_ring[0] && access(custom_ring, R_OK) == 0)
                                 ? custom_ring
-                                : ((access("/var/upgrade/alarm_ring.mp3", R_OK) == 0)
-                                       ? "/var/upgrade/alarm_ring.mp3"
-                                       : "/usr/local/resource/swf/alarm/alarm_tts.mp3");
+                                : ((access("/mnt/udisk/alarm_ring.mp3", R_OK) == 0)
+                                       ? "/mnt/udisk/alarm_ring.mp3"
+                                       : ((access("/var/upgrade/alarm_ring.mp3", R_OK) == 0)
+                                              ? "/var/upgrade/alarm_ring.mp3"
+                                              : "/usr/local/resource/swf/alarm/alarm_tts.mp3"));
     if (mp_api_resolve() == 0 && access(ring_path, R_OK) == 0)
     {
         pthread_mutex_lock(&g_mp_mutex);

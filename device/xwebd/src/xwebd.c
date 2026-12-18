@@ -642,6 +642,7 @@ static int handle_get_system(int fd, const char *body, const char *query) {
     int wifi_connected = 0;
     char wifi_ip[64] = "";
     long disk_total = 0, disk_used = 0, disk_free = 0;
+    long udisk_total = 0, udisk_free = 0;
     int assistant_installed = 0, assistant_running = 0;
     char assistant_version[32] = "";
     int cpu_usage = -1;
@@ -818,6 +819,13 @@ static int handle_get_system(int fd, const char *body, const char *query) {
     char esc_model[128], esc_kernel[128], esc_cpu[256], esc_wifi_ip[64];
     json_escape(model, esc_model, sizeof(esc_model));
     json_escape(kernel, esc_kernel, sizeof(esc_kernel));
+    {
+        struct statvfs usv;
+        if (statvfs("/mnt/udisk", &usv) == 0) {
+            udisk_total = (long)((uint64_t)usv.f_blocks * usv.f_frsize / 1024);
+            udisk_free  = (long)((uint64_t)usv.f_bavail * usv.f_frsize / 1024);
+        }
+    }
     json_escape(cpu, esc_cpu, sizeof(esc_cpu));
     json_escape(wifi_ip, esc_wifi_ip, sizeof(esc_wifi_ip));
 
@@ -827,6 +835,7 @@ static int handle_get_system(int fd, const char *body, const char *query) {
         "\"uptime_s\":%.0f,\"battery_cap\":%d,"
         "\"wifi_connected\":%s,\"wifi_ip\":\"%s\","
         "\"disk_total_kb\":%ld,\"disk_used_kb\":%ld,\"disk_free_kb\":%ld,"
+        "\"udisk_total_kb\":%ld,\"udisk_free_kb\":%ld,"
         "\"assistant_installed\":%s,\"assistant_running\":%s,\"assistant_version\":\"%s\","
         "\"cpu_usage\":%d,\"key_backlight\":%d}",
         esc_model, esc_kernel, esc_cpu,
@@ -834,6 +843,7 @@ static int handle_get_system(int fd, const char *body, const char *query) {
         uptime, battery,
         wifi_connected ? "true" : "false", esc_wifi_ip,
         disk_total, disk_used, disk_free,
+        udisk_total, udisk_free,
         assistant_installed ? "true" : "false", assistant_running ? "true" : "false", assistant_version,
         cpu_usage, key_backlight);
 
@@ -2786,7 +2796,7 @@ static int handle_study_clock_bg(int client_fd, const char *method, const char *
 static int handle_study_alarm_ring(int client_fd, const char *method, const char *query,
                                    int content_length, const char *body_read, int body_read_len) {
     const char *builtin_path = "/usr/local/resource/swf/alarm/alarm_tts.mp3";
-    const char *custom_path  = "/var/upgrade/alarm_ring.mp3";
+    const char *custom_path  = "/mnt/udisk/alarm_ring.mp3";
     const char *conf_path    = "/var/upgrade/alarm_ring.conf";
 
     if (strcmp(method, "GET") == 0) {
