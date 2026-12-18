@@ -2783,6 +2783,127 @@ static int handle_study_clock_bg(int client_fd, const char *method, const char *
     return send_error(client_fd, 405, "Method not allowed");
 }
 
+static int handle_study_alarm_ring(int client_fd, const char *method, const char *query,
+                                   int content_length, const char *body_read, int body_read_len) {
+    const char *builtin_path = "/usr/local/resource/swf/alarm/alarm_tts.mp3";
+    const char *custom_path  = "/var/upgrade/alarm_ring.mp3";
+    const char *conf_path    = "/var/upgrade/alarm_ring.conf";
+
+    if (strcmp(method, "GET") == 0) {
+        if (query && strstr(query, "preview=")) {
+            const char *fpath = strstr(query, "preview=custom") ? custom_path : builtin_path;
+            FILE *f = fopen(fpath, "rb");
+            if (!f) return send_error(client_fd, 404, "Audio not found");
+            fseek(f, 0, SEEK_END);
+            long sz = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            char hdr[256];
+            int hlen = snprintf(hdr, sizeof(hdr),
+                                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\n"
+                                "Access-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\n"
+                                "Content-Length: %ld\r\nConnection: close\r\n\r\n", sz);
+            if (send_all(client_fd, hdr, (size_t)hlen) == 0) {
+                char buf[4096];
+                size_t n;
+                while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+                    if (send_all(client_fd, buf, n) != 0) break;
+                }
+            }
+            fclose(f);
+            return 0;
+        }
+        bool custom_ok = (access(custom_path, R_OK) == 0);
+        char cur[160] = {0};
+        FILE *cf = fopen(conf_path, "r");
+        if (cf) {
+            if (fgets(cur, sizeof(cur), cf)) {
+                char *nl = strpbrk(cur, "\r\n");
+                if (nl) *nl = '\0';
+            }
+            fclose(cf);
+        }
+        const char *active = "builtin";
+        if (cur[0]) {
+            if (strcmp(cur, custom_path) == 0 && custom_ok) active = "custom";
+        } else if (custom_ok) {
+            active = "custom";
+        }
+        char resp[512];
+        snprintf(resp, sizeof(resp),
+                 "{\"active\":\"%s\",\"custom_exists\":%s,"
+                 "\"presets\":[{\"id\":\"builtin\",\"name\":\"系统原厂铃声 (alarm_tts.mp3)\"}]}",
+                 active, custom_ok ? "true" : "false");
+        return send_json(client_fd, 200, resp);
+    }
+
+    if (strcmp(method, "DELETE") == 0) {
+        unlink(custom_path);
+        FILE *cf = fopen(conf_path, "w");
+        if (cf) { fprintf(cf, "%s\n", builtin_path); fclose(cf); }
+        sync();
+        return send_json(client_fd, 200, "{\"ok\":true,\"active\":\"builtin\"}");
+    }
+
+    if (strcmp(method, "POST") == 0) {
+        if (query && strstr(query, "select=")) {
+            bool want_custom = (strstr(query, "select=custom") != NULL);
+            if (want_custom && access(custom_path, R_OK) != 0)
+                return send_error(client_fd, 404, "No custom ringtone uploaded");
+            FILE *cf = fopen(conf_path, "w");
+            if (!cf) return send_error(client_fd, 500, "Cannot write conf");
+            fprintf(cf, "%s\n", want_custom ? custom_path : builtin_path);
+            fclose(cf);
+            sync();
+            char resp[128];
+            snprintf(resp, sizeof(resp), "{\"ok\":true,\"active\":\"%s\"}", want_custom ? "custom" : "builtin");
+            return send_json(client_fd, 200, resp);
+        }
+        if (content_length <= 0 || content_length > 4 * 1024 * 1024)
+            return send_error(client_fd, 400, "MP3 size must be 1B ~ 4MB");
+        char tmp_path[256];
+        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", custom_path);
+        int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) return send_error(client_fd, 500, "Cannot write file");
+        char fbuf[4096];
+        int total = 0, from_sock = 0;
+        while (total < content_length) {
+            int n;
+            if (!from_sock && body_read && body_read_len > 0 && total < body_read_len) {
+                int avail = body_read_len - total;
+                int rem = content_length - total;
+                n = avail < rem ? avail : rem;
+                if (n > (int)sizeof(fbuf)) n = (int)sizeof(fbuf);
+                memcpy(fbuf, body_read + total, (size_t)n);
+            } else {
+                from_sock = 1;
+                int to_read = (int)sizeof(fbuf);
+                if (content_length - total < to_read) to_read = content_length - total;
+                n = (int)recv(client_fd, fbuf, (size_t)to_read, 0);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+            }
+            if (n > 0) {
+                if (write(fd, fbuf, (size_t)n) != n) {
+                    close(fd); unlink(tmp_path);
+                    return send_error(client_fd, 500, "Write failed");
+                }
+                total += n;
+            }
+        }
+        close(fd);
+        if (total != content_length) {
+            unlink(tmp_path);
+            return send_error(client_fd, 400, "Incomplete upload");
+        }
+        rename(tmp_path, custom_path);
+        FILE *cf = fopen(conf_path, "w");
+        if (cf) { fprintf(cf, "%s\n", custom_path); fclose(cf); }
+        sync();
+        return send_json(client_fd, 200, "{\"ok\":true,\"active\":\"custom\"}");
+    }
+    return send_error(client_fd, 405, "Method not allowed");
+}
+
 static int handle_license(int client_fd, const char *method, const char *body, int body_len) {
     char mid[32];
     zb_get_machine_id(mid, sizeof(mid));
@@ -2926,6 +3047,8 @@ static int handle_request(int client_fd) {
         return handle_study_brush_bg(client_fd, content_length, body, body_received);
     if (strcmp(path, "/api/study/clock_bg") == 0)
         return handle_study_clock_bg(client_fd, method, query, content_length, body, body_received);
+    if (strcmp(path, "/api/study/alarm_ring") == 0)
+        return handle_study_alarm_ring(client_fd, method, query, content_length, body, body_received);
 
     /* 上传路由(特殊处理，需要额外参数) */
     if (strcmp(method, "POST") == 0) {

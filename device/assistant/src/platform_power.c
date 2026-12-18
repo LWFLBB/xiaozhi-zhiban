@@ -253,6 +253,16 @@ static void *alarm_ring_thread(void *arg)
         fclose(rf);
         unlink("/tmp/alarm_ring_file");
     }
+    if (!custom_ring[0]) {
+        FILE *cf = fopen("/var/upgrade/alarm_ring.conf", "r");
+        if (cf) {
+            if (fgets(custom_ring, sizeof(custom_ring), cf)) {
+                char *nl = strpbrk(custom_ring, "\r\n");
+                if (nl) *nl = '\0';
+            }
+            fclose(cf);
+        }
+    }
     const char *ring_path = (custom_ring[0] && access(custom_ring, R_OK) == 0)
                                 ? custom_ring
                                 : ((access("/var/upgrade/alarm_ring.mp3", R_OK) == 0)
