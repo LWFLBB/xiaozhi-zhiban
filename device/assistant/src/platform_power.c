@@ -1409,6 +1409,194 @@ int platform_music_play_song(const char *query, char *out_title, size_t out_titl
     return 0;
 }
 
+#include <dirent.h>
+static int is_audio_file_name(const char *name)
+{
+    if (!name || name[0] == '.') return 0;
+    if (strcmp(name, "brush_remind.mp3") == 0 || strcmp(name, "alarm_ring.mp3") == 0) return 0;
+    const char *dot = strrchr(name, '.');
+    if (!dot) return 0;
+    return (strcasecmp(dot, ".mp3") == 0 || strcasecmp(dot, ".wav") == 0 ||
+            strcasecmp(dot, ".aac") == 0 || strcasecmp(dot, ".m4a") == 0 ||
+            strcasecmp(dot, ".flac") == 0);
+}
+
+static int find_next_audio_in_dir(const char *cur_path, char *next_path, size_t next_sz)
+{
+    const char *sl = strrchr(cur_path, '/');
+    if (!sl || sl == cur_path) return -1;
+    char dir[256];
+    size_t dlen = (size_t)(sl - cur_path);
+    if (dlen >= sizeof(dir)) dlen = sizeof(dir) - 1;
+    memcpy(dir, cur_path, dlen);
+    dir[dlen] = '\0';
+    const char *cur_base = sl + 1;
+
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    char first_name[160] = {0};
+    char best_next[160] = {0};
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (!is_audio_file_name(ent->d_name)) continue;
+        if (!first_name[0] || strcmp(ent->d_name, first_name) < 0)
+            snprintf(first_name, sizeof(first_name), "%s", ent->d_name);
+        if (strcmp(ent->d_name, cur_base) > 0 &&
+            (!best_next[0] || strcmp(ent->d_name, best_next) < 0))
+            snprintf(best_next, sizeof(best_next), "%s", ent->d_name);
+    }
+    closedir(d);
+    const char *pick = best_next[0] ? best_next : first_name;
+    if (!pick[0]) return -1;
+    snprintf(next_path, next_sz, "%s/%s", dir, pick);
+    return 0;
+}
+
+typedef struct {
+    uint32_t gen;
+    char path[384];
+} local_music_ctx_t;
+
+static void *local_music_thread(void *arg)
+{
+    local_music_ctx_t *ctx = (local_music_ctx_t *)arg;
+    char cur_path[384];
+    snprintf(cur_path, sizeof(cur_path), "%s", ctx->path);
+    uint32_t gen = ctx->gen;
+    free(ctx);
+
+    for (int track = 0; track < 50 && !g_music_stop_req && gen == g_music_gen; track++) {
+        if (access(cur_path, R_OK) != 0) break;
+        if (mp_api_resolve() != 0) break;
+        pthread_mutex_lock(&g_mp_mutex);
+        if (!g_music_stop_req && gen == g_music_gen) {
+            void *mp = s_f_open();
+            if (mp) {
+                char furl[420];
+                snprintf(furl, sizeof(furl), "file://%s", cur_path);
+                if (s_f_set(mp, furl) >= 0 && s_f_play(mp) >= 0) {
+                    PLOG_I("MUSIC", "本地起播: %s", cur_path);
+                    int prev_cur = -1, stagnant = 0;
+                    for (int i = 0; i < 3600 && !g_music_stop_req && gen == g_music_gen; i++) {
+                        usleep(250 * 1000);
+                        if (g_music_stop_req || gen != g_music_gen) break;
+                        if (!s_f_cur) continue;
+                        int cur = s_f_cur(mp);
+                        stagnant = (cur == prev_cur) ? stagnant + 1 : 0;
+                        prev_cur = cur;
+                        if (stagnant >= 8 && (cur > 0 || i >= 20)) break;
+                    }
+                    s_f_stop(mp);
+                }
+                s_f_close(mp);
+            }
+        }
+        pthread_mutex_unlock(&g_mp_mutex);
+
+        if (g_music_stop_req || gen != g_music_gen) break;
+        char next_path[384];
+        if (find_next_audio_in_dir(cur_path, next_path, sizeof(next_path)) != 0 ||
+            strcmp(next_path, cur_path) == 0) {
+            break;
+        }
+        snprintf(cur_path, sizeof(cur_path), "%s", next_path);
+    }
+
+    if (gen == g_music_gen) g_music_playing = 0;
+    return NULL;
+}
+
+int platform_music_play_local(const char *path)
+{
+    if (!path || !path[0]) return -1;
+    if (strncmp(path, "/mnt/card/", 10) != 0 &&
+        strncmp(path, "/mnt/external/", 14) != 0 &&
+        strncmp(path, "/mnt/udisk/", 11) != 0)
+        return -1;
+    if (strstr(path, "..") != NULL || access(path, R_OK) != 0)
+        return -1;
+    if (mp_api_resolve() != 0) return -1;
+
+    platform_music_stop();
+    local_music_ctx_t *ctx = (local_music_ctx_t *)malloc(sizeof(*ctx));
+    if (!ctx) return -1;
+    g_music_stop_req = 0;
+    g_music_playing = 1;
+    ctx->gen = ++g_music_gen;
+    snprintf(ctx->path, sizeof(ctx->path), "%s", path);
+
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&tid, &attr, local_music_thread, ctx) != 0) {
+        pthread_attr_destroy(&attr);
+        free(ctx);
+        g_music_playing = 0;
+        return -1;
+    }
+    pthread_attr_destroy(&attr);
+    return 0;
+}
+
+int platform_music_play_local_auto(const char *keyword, char *out_name, size_t out_sz)
+{
+    static const char *DIRS[3] = {"/mnt/card", "/mnt/external", "/mnt/udisk/music"};
+    char first_match[384] = {0};
+    char first_name[128] = {0};
+
+    for (int di = 0; di < 3; di++) {
+        DIR *d = opendir(DIRS[di]);
+        if (!d) continue;
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (ent->d_name[0] == '.') continue;
+            char full[384];
+            snprintf(full, sizeof(full), "%s/%s", DIRS[di], ent->d_name);
+            struct stat st;
+            if (stat(full, &st) != 0) continue;
+            if (S_ISDIR(st.st_mode)) {
+                DIR *sd = opendir(full);
+                if (sd) {
+                    struct dirent *se;
+                    while ((se = readdir(sd)) != NULL) {
+                        if (!is_audio_file_name(se->d_name)) continue;
+                        char subfull[384];
+                        snprintf(subfull, sizeof(subfull), "%s/%s", full, se->d_name);
+                        if (!first_match[0]) {
+                            snprintf(first_match, sizeof(first_match), "%s", subfull);
+                            snprintf(first_name, sizeof(first_name), "%s", se->d_name);
+                        }
+                        if (keyword && keyword[0] && strstr(se->d_name, keyword) != NULL) {
+                            if (out_name && out_sz) snprintf(out_name, out_sz, "%s", se->d_name);
+                            closedir(sd);
+                            closedir(d);
+                            return platform_music_play_local(subfull);
+                        }
+                    }
+                    closedir(sd);
+                }
+            } else if (is_audio_file_name(ent->d_name)) {
+                if (!first_match[0]) {
+                    snprintf(first_match, sizeof(first_match), "%s", full);
+                    snprintf(first_name, sizeof(first_name), "%s", ent->d_name);
+                }
+                if (keyword && keyword[0] && strstr(ent->d_name, keyword) != NULL) {
+                    if (out_name && out_sz) snprintf(out_name, out_sz, "%s", ent->d_name);
+                    closedir(d);
+                    return platform_music_play_local(full);
+                }
+            }
+        }
+        closedir(d);
+    }
+
+    if (!first_match[0]) return -1;
+    if (out_name && out_sz) snprintf(out_name, out_sz, "%s", first_name);
+    return platform_music_play_local(first_match);
+}
+
 /* ---- 优雅关机 ---- */
 
 /**

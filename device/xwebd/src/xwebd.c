@@ -2793,6 +2793,118 @@ static int handle_study_clock_bg(int client_fd, const char *method, const char *
     return send_error(client_fd, 405, "Method not allowed");
 }
 
+static int is_audio_ext_str(const char *name) {
+    if (!name || name[0] == '.') return 0;
+    if (strcmp(name, "brush_remind.mp3") == 0 || strcmp(name, "alarm_ring.mp3") == 0) return 0;
+    const char *dot = strrchr(name, '.');
+    if (!dot) return 0;
+    return (strcasecmp(dot, ".mp3") == 0 || strcasecmp(dot, ".wav") == 0 ||
+            strcasecmp(dot, ".aac") == 0 || strcasecmp(dot, ".m4a") == 0 ||
+            strcasecmp(dot, ".flac") == 0);
+}
+
+static bool has_tf_mounted(void) {
+    FILE *f = fopen("/proc/mounts", "r");
+    if (!f) return false;
+    char line[256];
+    bool ok = false;
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, " /mnt/card ") || strstr(line, " /mnt/external ")) {
+            ok = true;
+            break;
+        }
+    }
+    fclose(f);
+    return ok;
+}
+
+static int handle_study_local_music(int client_fd, const char *method, const char *query,
+                                    const char *body, int body_len) {
+    if (strcmp(method, "GET") == 0) {
+        size_t cap = 16384;
+        char *buf = (char *)malloc(cap);
+        if (!buf) return send_error(client_fd, 500, "OOM");
+        bool tf = has_tf_mounted();
+        int len = snprintf(buf, cap, "{\"tf_mounted\":%s,\"songs\":[", tf ? "true" : "false");
+        static const char *DIRS[3] = {"/mnt/card", "/mnt/external", "/mnt/udisk/music"};
+        static const char *LOCS[3] = {"TF卡", "外接存储", "机身"};
+        int cnt = 0;
+        for (int di = 0; di < 3 && cnt < 60 && len + 512 < (int)cap; di++) {
+            DIR *d = opendir(DIRS[di]);
+            if (!d) continue;
+            struct dirent *ent;
+            while ((ent = readdir(d)) != NULL && cnt < 60 && len + 512 < (int)cap) {
+                if (ent->d_name[0] == '.') continue;
+                char full[384];
+                snprintf(full, sizeof(full), "%s/%s", DIRS[di], ent->d_name);
+                struct stat st;
+                if (stat(full, &st) != 0) continue;
+                if (S_ISDIR(st.st_mode)) {
+                    DIR *sd = opendir(full);
+                    if (sd) {
+                        struct dirent *se;
+                        while ((se = readdir(sd)) != NULL && cnt < 60 && len + 512 < (int)cap) {
+                            if (!is_audio_ext_str(se->d_name)) continue;
+                            char subfull[384], en[256], ep[512];
+                            snprintf(subfull, sizeof(subfull), "%s/%s", full, se->d_name);
+                            json_escape(se->d_name, en, sizeof(en));
+                            json_escape(subfull, ep, sizeof(ep));
+                            len += snprintf(buf + len, cap - (size_t)len,
+                                            "%s{\"name\":\"%s\",\"path\":\"%s\",\"loc\":\"%s\"}",
+                                            cnt > 0 ? "," : "", en, ep, LOCS[di]);
+                            cnt++;
+                        }
+                        closedir(sd);
+                    }
+                } else if (is_audio_ext_str(ent->d_name)) {
+                    char en[256], ep[512];
+                    json_escape(ent->d_name, en, sizeof(en));
+                    json_escape(full, ep, sizeof(ep));
+                    len += snprintf(buf + len, cap - (size_t)len,
+                                    "%s{\"name\":\"%s\",\"path\":\"%s\",\"loc\":\"%s\"}",
+                                    cnt > 0 ? "," : "", en, ep, LOCS[di]);
+                    cnt++;
+                }
+            }
+            closedir(d);
+        }
+        len += snprintf(buf + len, cap - (size_t)len, "]}");
+        int rc = send_json(client_fd, 200, buf);
+        free(buf);
+        return rc;
+    }
+
+    if (strcmp(method, "POST") == 0) {
+        if (query && strstr(query, "action=stop")) {
+            char scmd[] = "{\"cmd\":\"stop_music\"}";
+            if (send_sair_cmd(scmd, sizeof(scmd) - 1) == 0) signal_sair("停止本地音乐");
+            return send_json(client_fd, 200, "{\"ok\":true}");
+        }
+        if (!body || body_len <= 0 || body_len >= 380)
+            return send_error(client_fd, 400, "Invalid path");
+        char pbuf[384];
+        memcpy(pbuf, body, (size_t)body_len);
+        pbuf[body_len] = '\0';
+        char *nl = strpbrk(pbuf, "\r\n");
+        if (nl) *nl = '\0';
+        if ((strncmp(pbuf, "/mnt/card/", 10) != 0 &&
+             strncmp(pbuf, "/mnt/external/", 14) != 0 &&
+             strncmp(pbuf, "/mnt/udisk/", 11) != 0) ||
+            strstr(pbuf, "..") != NULL || access(pbuf, R_OK) != 0) {
+            return send_error(client_fd, 400, "File not accessible");
+        }
+        FILE *f = fopen("/tmp/local_music_req.txt.tmp", "wb");
+        if (!f) return send_error(client_fd, 500, "Cannot write request");
+        fprintf(f, "%s\n", pbuf);
+        fclose(f);
+        rename("/tmp/local_music_req.txt.tmp", "/tmp/local_music_req.txt");
+        char pcmd[] = "{\"cmd\":\"play_local\"}";
+        if (send_sair_cmd(pcmd, sizeof(pcmd) - 1) == 0) signal_sair("播放本地音乐");
+        return send_json(client_fd, 200, "{\"ok\":true}");
+    }
+    return send_error(client_fd, 405, "Method not allowed");
+}
+
 static int handle_study_alarm_ring(int client_fd, const char *method, const char *query,
                                    int content_length, const char *body_read, int body_read_len) {
     const char *builtin_path = "/usr/local/resource/swf/alarm/alarm_tts.mp3";
@@ -3059,6 +3171,8 @@ static int handle_request(int client_fd) {
         return handle_study_clock_bg(client_fd, method, query, content_length, body, body_received);
     if (strcmp(path, "/api/study/alarm_ring") == 0)
         return handle_study_alarm_ring(client_fd, method, query, content_length, body, body_received);
+    if (strcmp(path, "/api/study/local_music") == 0)
+        return handle_study_local_music(client_fd, method, query, body, body_received);
 
     /* 上传路由(特殊处理，需要额外参数) */
     if (strcmp(method, "POST") == 0) {

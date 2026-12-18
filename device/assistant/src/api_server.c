@@ -611,6 +611,28 @@ void api_server_check_commands(void)
         extern void platform_alarm_stop(void);
         platform_alarm_stop();
     }
+    else if (strcmp(cmd, "play_local") == 0)
+    {
+        char lpath[384] = {0};
+        FILE *lf = fopen("/tmp/local_music_req.txt", "r");
+        if (lf) {
+            if (fgets(lpath, sizeof(lpath), lf)) {
+                char *nl = strpbrk(lpath, "\r\n");
+                if (nl) *nl = '\0';
+            }
+            fclose(lf);
+            unlink("/tmp/local_music_req.txt");
+        }
+        if (lpath[0]) {
+            extern int platform_music_play_local(const char *path);
+            platform_music_play_local(lpath);
+        }
+    }
+    else if (strcmp(cmd, "stop_music") == 0)
+    {
+        extern void platform_music_stop(void);
+        platform_music_stop();
+    }
     else if (strcmp(cmd, "poweroff") == 0)
     {
         /* 电池插件低电自护: 原生低电链实测不触发(2026-08-30 深放3.12V硬断电),
