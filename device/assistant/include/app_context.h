@@ -41,6 +41,11 @@ typedef struct app_context_t {
 
     pthread_t connect_thread;
     volatile int connect_thread_active;  /* 连接线程存活标志, 清理前须 join 等它退出 */
+    pthread_t wake_reply_thread;
+    volatile int wake_reply_thread_active;
+    volatile int wake_reply_playing;
+    volatile int wake_reply_abort;
+    volatile int hello_pending_after_wake_reply;
     int connecting;
     int proto_initialized;
     int player_initialized;

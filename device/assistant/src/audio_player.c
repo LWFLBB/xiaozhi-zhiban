@@ -326,6 +326,43 @@ void audio_player_release_track(audio_player_t *player)
     PLOG_I("PLAYER", "轨道已释放（解码器保留）");
 }
 
+/* 将 int16 单声道样本转为 int32 并写入 AudioTrack（调用方已持 player->mutex） */
+static int write_s16_to_track_locked(audio_player_t *player, const int16_t *samples, int num_samples)
+{
+    int offset = 0;
+    while (offset < num_samples)
+    {
+        if (player->aborted || !player->playing)
+            return -1;
+
+        int chunk = num_samples - offset;
+        if (chunk > S32_BUF_SAMPLES)
+            chunk = S32_BUF_SAMPLES;
+
+        for (int i = 0; i < chunk; i++)
+        {
+            player->s32_buf[i] = (int32_t)samples[offset + i] << player->s16_to_s32_shift;
+        }
+
+        audio_track_write_params_t params;
+        memset(&params, 0, sizeof(params));
+        params.channel_data[0] = player->s32_buf;
+        params.num_channels = player->channels;
+        params.num_samples = chunk;
+        params.shift_bits = 0;
+
+        int ret = audio_track_write_data(player->track_handle, &params);
+        if (ret != 0)
+        {
+            PLOG_W("PLAYER", "audio_track_write_data 写入失败: %d", ret);
+            return ret;
+        }
+
+        offset += chunk;
+    }
+    return 0;
+}
+
 /**
  * @brief 写入Opus编码的音频数据并播放
  * @param player 音频播放器实例指针
@@ -379,36 +416,11 @@ int audio_player_write_opus(audio_player_t *player, const uint8_t *opus_data, si
         return -1;
     }
 
-    /* 分块将int16转换为int32并写入播放轨道 */
-    int offset = 0;
-    while (offset < samples)
+    int ret = write_s16_to_track_locked(player, player->decode_buf, samples);
+    if (ret != 0)
     {
-        int chunk = samples - offset;
-        if (chunk > S32_BUF_SAMPLES)
-            chunk = S32_BUF_SAMPLES;
-
-        /* int16左移转换为int32格式 */
-        for (int i = 0; i < chunk; i++)
-        {
-            player->s32_buf[i] = (int32_t)player->decode_buf[offset + i] << player->s16_to_s32_shift;
-        }
-
-        audio_track_write_params_t params;
-        memset(&params, 0, sizeof(params));
-        params.channel_data[0] = player->s32_buf;
-        params.num_channels = player->channels;
-        params.num_samples = chunk;
-        params.shift_bits = 0;
-
-        int ret = audio_track_write_data(player->track_handle, &params);
-        if (ret != 0)
-        {
-            PLOG_W("PLAYER", "audio_track_write_data 写入失败: %d", ret);
-            pthread_mutex_unlock(&player->mutex);
-            return ret;
-        }
-
-        offset += chunk;
+        pthread_mutex_unlock(&player->mutex);
+        return ret;
     }
 
     /* 将时间戳推入时间戳队列 */
@@ -419,6 +431,33 @@ int audio_player_write_opus(audio_player_t *player, const uint8_t *opus_data, si
 
     pthread_mutex_unlock(&player->mutex);
     return 0;
+}
+
+/**
+ * @brief 直接写入 16-bit PCM 样本并播放（用于本地 WAV 唤醒应答零延迟播报）
+ */
+int audio_player_write_pcm_s16(audio_player_t *player, const int16_t *samples, size_t num_samples)
+{
+    if (!player || !samples || num_samples == 0)
+        return -1;
+
+    pthread_mutex_lock(&player->mutex);
+    if (!player->playing || player->aborted)
+    {
+        pthread_mutex_unlock(&player->mutex);
+        return -1;
+    }
+    if (!player->track_open || !player->track_handle)
+    {
+        if (do_open_track(player) != 0)
+        {
+            pthread_mutex_unlock(&player->mutex);
+            return -1;
+        }
+    }
+    int ret = write_s16_to_track_locked(player, samples, (int)num_samples);
+    pthread_mutex_unlock(&player->mutex);
+    return ret;
 }
 
 /**

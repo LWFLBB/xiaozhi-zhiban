@@ -35,6 +35,7 @@ int audio_player_stop_with_wait(audio_player_t *player, bool wait_for_completion
 void audio_player_release_track(audio_player_t *player);
 void audio_player_reset_decoder(audio_player_t *player);
 int audio_player_write_opus(audio_player_t *player, const uint8_t *opus_data, size_t opus_len, uint32_t timestamp);
+int audio_player_write_pcm_s16(audio_player_t *player, const int16_t *samples, size_t num_samples);
 void audio_player_clear_buffer(audio_player_t *player);
 
 int audio_player_set_sample_rate(audio_player_t *player, int new_sample_rate);

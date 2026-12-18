@@ -1147,31 +1147,6 @@ static void on_proto_json(const char *json, size_t len, void *user_data)
                app->proto.server_frame_duration,
                (unsigned long long)(get_time_ms() - app->session_start_ms));
 
-        if (app->player_initialized)
-        {
-            if (app->player.sample_rate != app->proto.server_sample_rate)
-            {
-                PLOG_I("PROTO", "采样率变化: %d -> %d, 重建解码器",
-                       app->player.sample_rate, app->proto.server_sample_rate);
-                audio_player_set_sample_rate(&app->player, app->proto.server_sample_rate);
-            }
-            app->player.ts_queue = &app->proto.ts_queue;
-        }
-        else
-        {
-            int player_ret = audio_player_init(&app->player, app->proto.server_sample_rate, 1);
-            if (player_ret == 0)
-            {
-                app->player_initialized = 1;
-                app->player.ts_queue = &app->proto.ts_queue;
-                audio_player_set_volume(&app->player, 60);
-            }
-            else
-            {
-                PLOG_E("PROTO", "audio_player_init 失败: %d", player_ret);
-            }
-        }
-
         if (!app->recorder_initialized)
         {
             int rec_ret = audio_recorder_module_init(&app->recorder_mod, &app->proto, &app->audio_disp);
@@ -1189,7 +1164,47 @@ static void on_proto_json(const char *json, size_t len, void *user_data)
             audio_recorder_module_set_proto(&app->recorder_mod, &app->proto);
         }
 
-        state_machine_transition(&app->sm, kStateListening);
+        if (app->wake_reply_playing)
+        {
+            /* 本地唤醒应答“我在听，请说”仍在播报中：暂缓切入 Listening 和开启录音，
+             * 等播完避让回声后再由主循环无缝接管 */
+            app->hello_pending_after_wake_reply = 1;
+            if (app->self_pipe[1] >= 0)
+            {
+                char c = 'H';
+                write(app->self_pipe[1], &c, 1);
+            }
+            kill(getpid(), SIGUSR1);
+            PLOG_I("PROTO", "hello 已就绪, 等待唤醒应答播完后进入 Listening");
+        }
+        else
+        {
+            if (app->player_initialized)
+            {
+                if (app->player.sample_rate != app->proto.server_sample_rate)
+                {
+                    PLOG_I("PROTO", "采样率变化: %d -> %d, 重建解码器",
+                           app->player.sample_rate, app->proto.server_sample_rate);
+                    audio_player_set_sample_rate(&app->player, app->proto.server_sample_rate);
+                }
+                app->player.ts_queue = &app->proto.ts_queue;
+            }
+            else
+            {
+                int player_ret = audio_player_init(&app->player, app->proto.server_sample_rate, 1);
+                if (player_ret == 0)
+                {
+                    app->player_initialized = 1;
+                    app->player.ts_queue = &app->proto.ts_queue;
+                    audio_player_set_volume(&app->player, 60);
+                }
+                else
+                {
+                    PLOG_E("PROTO", "audio_player_init 失败: %d", player_ret);
+                }
+            }
+            state_machine_transition(&app->sm, kStateListening);
+        }
     }
     else if (strcmp(type_str, "tts") == 0)
     {
@@ -1567,6 +1582,215 @@ static void wait_connect_thread_exit(app_context_t *app)
     protocol_handler_abort_connect(&app->proto);
     pthread_join(app->connect_thread, NULL);
     app->connect_thread_active = 0;
+}
+
+#define WAKE_REPLY_WAV_PATH "/mnt/udisk/wake_reply.wav"
+#define WAKE_REPLY_DISABLE_FLAG "/var/upgrade/.no_wake_reply"
+
+static uint16_t read_le16(const uint8_t *p)
+{
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t read_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* 解析标准 16-bit 单声道 PCM WAV 文件头 */
+static int parse_wav_s16_mono(FILE *f, int *sample_rate, long *data_offset, uint32_t *data_bytes)
+{
+    uint8_t riff[12];
+    if (fread(riff, 1, 12, f) != 12)
+        return -1;
+    if (memcmp(riff, "RIFF", 4) != 0 || memcmp(riff + 8, "WAVE", 4) != 0)
+        return -1;
+
+    int found_fmt = 0, found_data = 0;
+    int sr = 0, ch = 0, bits = 0, fmt = 0;
+    uint32_t dsz = 0;
+    long doff = 0;
+
+    while (!found_data)
+    {
+        uint8_t chdr[8];
+        if (fread(chdr, 1, 8, f) != 8)
+            break;
+        uint32_t csz = read_le32(chdr + 4);
+        if (memcmp(chdr, "fmt ", 4) == 0 && csz >= 16)
+        {
+            uint8_t fbuf[16];
+            if (fread(fbuf, 1, 16, f) != 16)
+                return -1;
+            fmt = read_le16(fbuf);
+            ch = read_le16(fbuf + 2);
+            sr = (int)read_le32(fbuf + 4);
+            bits = read_le16(fbuf + 14);
+            if (csz > 16)
+                fseek(f, (long)(csz - 16), SEEK_CUR);
+            found_fmt = 1;
+        }
+        else if (memcmp(chdr, "data", 4) == 0)
+        {
+            doff = ftell(f);
+            dsz = csz;
+            found_data = 1;
+            break;
+        }
+        else
+        {
+            fseek(f, (long)csz, SEEK_CUR);
+        }
+        if (csz & 1)
+            fseek(f, 1, SEEK_CUR);
+    }
+
+    if (!found_fmt || !found_data || fmt != 1 || ch != 1 || bits != 16 || sr < 8000 || sr > 48000 || dsz < 2)
+        return -1;
+
+    *sample_rate = sr;
+    *data_offset = doff;
+    *data_bytes = dsz;
+    return 0;
+}
+
+static void wake_reply_stop_and_join(app_context_t *app)
+{
+    if (!app)
+        return;
+    app->wake_reply_abort = 1;
+    if (app->wake_reply_thread_active)
+    {
+        if (!pthread_equal(pthread_self(), app->wake_reply_thread))
+        {
+            if (app->player_initialized)
+            {
+                app->player.aborted = true;
+                audio_player_stop(&app->player);
+            }
+            pthread_join(app->wake_reply_thread, NULL);
+            app->wake_reply_thread_active = 0;
+        }
+    }
+    app->wake_reply_playing = 0;
+    app->hello_pending_after_wake_reply = 0;
+}
+
+static void *wake_reply_thread_func(void *arg)
+{
+    app_context_t *app = (app_context_t *)arg;
+    prctl(PR_SET_NAME, "wake_reply");
+
+    FILE *f = fopen(WAKE_REPLY_WAV_PATH, "rb");
+    if (!f)
+        goto done;
+
+    int sr = 0;
+    long data_off = 0;
+    uint32_t data_bytes = 0;
+    if (parse_wav_s16_mono(f, &sr, &data_off, &data_bytes) != 0)
+    {
+        PLOG_W("WAKEUP", "wake_reply.wav 格式无效(需 16-bit 单声道 PCM WAV)");
+        fclose(f);
+        goto done;
+    }
+
+    if (app->player.sample_rate != sr)
+        audio_player_set_sample_rate(&app->player, sr);
+
+    app->player.aborted = false;
+    if (audio_player_start(&app->player) != 0)
+    {
+        fclose(f);
+        goto done;
+    }
+    audio_player_set_volume(&app->player, 60);
+
+    uint64_t start_ms = get_time_ms();
+    uint64_t total_samples = 0;
+    int16_t pcm_buf[960];
+    uint32_t rem = data_bytes;
+    fseek(f, data_off, SEEK_SET);
+
+    while (rem >= 2 && !app->wake_reply_abort && g_running)
+    {
+        size_t want_bytes = sizeof(pcm_buf);
+        if (want_bytes > rem)
+            want_bytes = rem & ~1u;
+        size_t nread = fread(pcm_buf, 1, want_bytes, f);
+        if (nread < 2)
+            break;
+        size_t nsamp = nread / 2;
+        if (audio_player_write_pcm_s16(&app->player, pcm_buf, nsamp) != 0)
+            break;
+        total_samples += nsamp;
+        rem -= (uint32_t)(nsamp * 2);
+    }
+    fclose(f);
+
+    audio_player_stop(&app->player);
+    app->player.aborted = false;
+
+    /* 补足真实播音时长 + 220ms 尾音避让，防止麦克风把机器自己的声音录进云端 */
+    uint64_t dur_ms = (total_samples * 1000ULL) / (uint64_t)sr + 220ULL;
+    while (!app->wake_reply_abort && g_running && (get_time_ms() - start_ms) < dur_ms)
+    {
+        usleep(20000);
+    }
+
+done:
+    app->wake_reply_playing = 0;
+    if (app->self_pipe[1] >= 0)
+    {
+        char c = 'R';
+        write(app->self_pipe[1], &c, 1);
+    }
+    kill(getpid(), SIGUSR1);
+    return NULL;
+}
+
+static void wake_reply_start(app_context_t *app)
+{
+    wake_reply_stop_and_join(app);
+
+    if (app->pending_study_prompt[0] != '\0')
+        return;
+    if (access(WAKE_REPLY_DISABLE_FLAG, F_OK) == 0)
+        return;
+    if (access(WAKE_REPLY_WAV_PATH, R_OK) != 0)
+        return;
+
+    if (!app->player_initialized)
+    {
+        if (audio_player_init(&app->player, 24000, 1) == 0)
+        {
+            app->player_initialized = 1;
+        }
+        else
+        {
+            PLOG_W("WAKEUP", "audio_player_init 失败, 跳过唤醒应答音");
+            return;
+        }
+    }
+
+    app->wake_reply_abort = 0;
+    app->wake_reply_playing = 1;
+    app->hello_pending_after_wake_reply = 0;
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 32 * 1024);
+    if (pthread_create(&app->wake_reply_thread, &attr, wake_reply_thread_func, app) == 0)
+    {
+        app->wake_reply_thread_active = 1;
+        PLOG_I("WAKEUP", "已启动本地唤醒应答播报 (%s)", WAKE_REPLY_WAV_PATH);
+    }
+    else
+    {
+        app->wake_reply_playing = 0;
+        PLOG_W("WAKEUP", "创建 wake_reply 线程失败");
+    }
+    pthread_attr_destroy(&attr);
 }
 
 /**
@@ -2174,7 +2398,8 @@ static void on_state_changed(xiaozhi_state_t from, xiaozhi_state_t to, void *use
             audio_precache_stop(&app->recorder_mod.precache);
             audio_recorder_module_stop_sending(&app->recorder_mod);
         }
-        /* 停止并释放播放器音轨 */
+        /* 停止唤醒应答播报并释放播放器音轨 */
+        wake_reply_stop_and_join(app);
         if (app->player_initialized)
         {
             audio_player_stop(&app->player);
@@ -2425,7 +2650,9 @@ static void process_pending_wakeup(app_context_t *app)
     app->in_session = 1;
     app->session_start_ms = now;
 
-    if (app->recorder_initialized && app->precache_enabled)
+    wake_reply_start(app);
+
+    if (!app->wake_reply_playing && app->recorder_initialized && app->precache_enabled)
     {
         audio_precache_start(&app->recorder_mod.precache);
         PLOG_I("WAKEUP", "音频预缓存已启动, 唤醒后音频将被缓存");
@@ -2581,6 +2808,7 @@ static void do_hot_update(app_context_t *app)
 
     app->recorder_running = 0;
 
+    wake_reply_stop_and_join(app);
     if (app->player_initialized)
     {
         audio_player_stop(&app->player);
@@ -3354,6 +3582,27 @@ int main(int argc, char *argv[])
             app->pending_study_prompt[0] = '\0';
         }
 
+        /* 唤醒应答语音播完后，若服务端 hello 已就绪则立刻进入 Listening 开始收音 */
+        if (app->hello_pending_after_wake_reply && !app->wake_reply_playing)
+        {
+            app->hello_pending_after_wake_reply = 0;
+            xiaozhi_state_t cur = state_machine_get_state(&app->sm);
+            if (cur == kStateConnecting && protocol_handler_is_connected(&app->proto))
+            {
+                if (app->player_initialized)
+                {
+                    if (app->player.sample_rate != app->proto.server_sample_rate)
+                    {
+                        PLOG_I("PROTO", "唤醒应答播完后切换采样率: %d -> %d",
+                               app->player.sample_rate, app->proto.server_sample_rate);
+                        audio_player_set_sample_rate(&app->player, app->proto.server_sample_rate);
+                    }
+                    app->player.ts_queue = &app->proto.ts_queue;
+                }
+                state_machine_transition(&app->sm, kStateListening);
+            }
+        }
+
         /* 清理完成后转换到Idle */
         if (app->pending_cleaning_done)
         {
@@ -3476,6 +3725,7 @@ int main(int argc, char *argv[])
     pthread_join(app->recorder_thread, NULL);
 
     /* 清理所有模块资源 */
+    wake_reply_stop_and_join(app);
     wait_connect_thread_exit(app);
     if (app->proto_initialized)
     {
