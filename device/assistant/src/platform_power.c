@@ -1559,8 +1559,12 @@ static int find_random_audio_in_dir(const char *cur_path, char *out_path, size_t
     }
     closedir(d);
     if (cnt == 0) return -1;
-    unsigned int seed = (unsigned int)time(NULL) ^ (unsigned int)getpid();
-    int pick = (int)(rand_r(&seed) % (unsigned int)cnt);
+    unsigned int seed = (unsigned int)getpid();
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    seed ^= (unsigned int)tv.tv_sec ^ (unsigned int)tv.tv_usec;
+    seed = seed * 1103515245u + 12345u;
+    int pick = (int)((seed >> 16) % (unsigned int)cnt);
     if (cnt > 1 && strcmp(items[pick], cur_base) == 0) {
         pick = (pick + 1) % cnt;
     }
@@ -1600,19 +1604,19 @@ static void *local_music_thread(void *arg)
                     local_music_write_status(1);
                     PLOG_I("MUSIC", "本地起播: %s (total_ms=%d)", cur_path, (int)g_local_total_ms);
 
-                    struct timespec ts_prev;
-                    clock_gettime(CLOCK_MONOTONIC, &ts_prev);
+                    struct timeval tv_prev;
+                    gettimeofday(&tv_prev, NULL);
                     int prev_cur = -1, stagnant = 0;
                     int tick = 0;
                     for (int i = 0; i < 7200 && !g_music_stop_req && gen == g_music_gen; i++) {
                         usleep(250 * 1000);
                         if (g_music_stop_req || gen != g_music_gen) break;
 
-                        struct timespec ts_now;
-                        clock_gettime(CLOCK_MONOTONIC, &ts_now);
-                        long dt_ms = (ts_now.tv_sec - ts_prev.tv_sec) * 1000L +
-                                     (ts_now.tv_nsec - ts_prev.tv_nsec) / 1000000L;
-                        ts_prev = ts_now;
+                        struct timeval tv_now;
+                        gettimeofday(&tv_now, NULL);
+                        long dt_ms = (tv_now.tv_sec - tv_prev.tv_sec) * 1000L +
+                                     (tv_now.tv_usec - tv_prev.tv_usec) / 1000L;
+                        tv_prev = tv_now;
 
                         if (g_local_pause_req && !g_local_paused) {
                             g_local_pause_req = 0;
