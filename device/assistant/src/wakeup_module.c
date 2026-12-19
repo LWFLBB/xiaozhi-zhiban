@@ -352,36 +352,44 @@ static int load_config(void)
         }
     }
 
-    /* 读取并校验可选的自定义唤醒词和本地命令词配置 */
-    if (get_config("CUSTOM_WAKE_WORD", g_custom_wake_word, sizeof(g_custom_wake_word)) >= 0 &&
-        g_custom_wake_word[0] != '\0' && !is_valid_wake_pinyin(g_custom_wake_word))
+    /* 读取并校验可选的自定义唤醒词和本地命令词配置
+     * 铁律: libsair_asr.so 只判断 get_config("CUSTOM_WAKE_WORD") != -1，不判空串!
+     *       一旦把 CUSTOM_WAKE_WORD 写成 ""，会拼出尾部空词条触发 libduilite_fespl.so 0x1573dc 空指针崩溃!
+     *       因此严禁向 CUSTOM_WAKE_WORD/CUSTOM_WAKE_THRESH 写入 ""，若键已存在且非法或为空则镜像为主唤醒词。 */
+    int custom_key_exists = (get_config("CUSTOM_WAKE_WORD", g_custom_wake_word, sizeof(g_custom_wake_word)) != -1);
+    if (custom_key_exists)
     {
-        PLOG_W("WAKEUP", "持久化 CUSTOM_WAKE_WORD 非法([%s]), 已清空自愈", g_custom_wake_word);
-        g_custom_wake_word[0] = '\0';
-        set_config("CUSTOM_WAKE_WORD", "", 1);
-        need_sync = 1;
+        normalize_wake_pinyin(g_custom_wake_word);
+        if (g_custom_wake_word[0] == '\0' || !is_valid_wake_pinyin(g_custom_wake_word))
+        {
+            PLOG_W("WAKEUP", "持久化 CUSTOM_WAKE_WORD 为空或非法([%s]), 自愈镜像为主唤醒词([%s])",
+                   g_custom_wake_word, g_main_wake_word);
+            snprintf(g_custom_wake_word, sizeof(g_custom_wake_word), "%s", g_main_wake_word);
+            set_config("CUSTOM_WAKE_WORD", g_custom_wake_word, (int)strlen(g_custom_wake_word) + 1);
+            need_sync = 1;
+        }
     }
-    if (get_config("CUSTOM_WAKE_THRESH", g_custom_wake_thresh, sizeof(g_custom_wake_thresh)) >= 0 &&
-        g_custom_wake_thresh[0] != '\0' && !is_valid_thresh_str(g_custom_wake_thresh))
+    int cthresh_key_exists = (get_config("CUSTOM_WAKE_THRESH", g_custom_wake_thresh, sizeof(g_custom_wake_thresh)) != -1);
+    if (custom_key_exists || cthresh_key_exists)
     {
-        g_custom_wake_thresh[0] = '\0';
-        set_config("CUSTOM_WAKE_THRESH", "", 1);
-        need_sync = 1;
+        if (g_custom_wake_thresh[0] == '\0' || !is_valid_thresh_str(g_custom_wake_thresh))
+        {
+            const char *safe_cth = g_main_wake_thresh[0] ? g_main_wake_thresh : "0.15";
+            snprintf(g_custom_wake_thresh, sizeof(g_custom_wake_thresh), "%s", safe_cth);
+            set_config("CUSTOM_WAKE_THRESH", g_custom_wake_thresh, (int)strlen(g_custom_wake_thresh) + 1);
+            need_sync = 1;
+        }
     }
     if (get_config("LOCAL_COMMAND_WORD", g_local_command_word, sizeof(g_local_command_word)) >= 0 &&
         g_local_command_word[0] != '\0' && !is_valid_wake_pinyin(g_local_command_word))
     {
-        PLOG_W("WAKEUP", "持久化 LOCAL_COMMAND_WORD 非法([%s]), 已清空自愈", g_local_command_word);
+        PLOG_W("WAKEUP", "持久化 LOCAL_COMMAND_WORD 非法([%s]), 忽略脏值", g_local_command_word);
         g_local_command_word[0] = '\0';
-        set_config("LOCAL_COMMAND_WORD", "", 1);
-        need_sync = 1;
     }
     if (get_config("LOCAL_COMMAND_THRESH", g_local_command_thresh, sizeof(g_local_command_thresh)) >= 0 &&
         g_local_command_thresh[0] != '\0' && !is_valid_thresh_str(g_local_command_thresh))
     {
         g_local_command_thresh[0] = '\0';
-        set_config("LOCAL_COMMAND_THRESH", "", 1);
-        need_sync = 1;
     }
 
     /* 支持从 /var/upgrade/wake_word.conf 覆盖唤醒词与阈值（严格校验纯拼音，拒绝中文污染） */
@@ -469,14 +477,16 @@ static int load_config(void)
                     need_sync = 1;
                 }
             }
-            else if (g_custom_wake_word[0] != '\0')
+            else if (custom_key_exists || cthresh_key_exists)
             {
-                PLOG_I("WAKEUP", "wake_word.conf 未配置 custom=, 清理残留 CUSTOM_WAKE_WORD([%s])",
-                       g_custom_wake_word);
-                g_custom_wake_word[0] = '\0';
-                g_custom_wake_thresh[0] = '\0';
-                set_config("CUSTOM_WAKE_WORD", "", 1);
-                set_config("CUSTOM_WAKE_THRESH", "", 1);
+                /* libsair_asr.so 只要检测到 CUSTOM_WAKE_WORD 键存在(!=-1)就会传给 DUILite，
+                 * 写 "" 会导致 SIGSEGV；改为同步镜像当前主唤醒词，避免残留旧词或空词条崩溃。 */
+                PLOG_I("WAKEUP", "wake_word.conf 未配置 custom=, 将已存在的 CUSTOM_WAKE_WORD 同步为主唤醒词([%s])",
+                       g_main_wake_word);
+                snprintf(g_custom_wake_word, sizeof(g_custom_wake_word), "%s", g_main_wake_word);
+                snprintf(g_custom_wake_thresh, sizeof(g_custom_wake_thresh), "%s", g_main_wake_thresh);
+                set_config("CUSTOM_WAKE_WORD", g_custom_wake_word, (int)strlen(g_custom_wake_word) + 1);
+                set_config("CUSTOM_WAKE_THRESH", g_custom_wake_thresh, (int)strlen(g_custom_wake_thresh) + 1);
                 need_sync = 1;
             }
             PLOG_I("WAKEUP", "已加载 /var/upgrade/wake_word.conf: main=[%s] thresh=[%s] custom=[%s] cthresh=[%s]",
