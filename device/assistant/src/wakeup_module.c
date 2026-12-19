@@ -311,20 +311,21 @@ static int load_config(void)
         snprintf(g_main_wake_word, sizeof(g_main_wake_word), "zhi ban zhi ban");
     }
 
-    /* 读取主唤醒词阈值，缺失/非法/与唤醒词个数不匹配时自愈回退默认 0.5 */
+    /* 读取主唤醒词阈值，缺失/非法/与唤醒词个数不匹配时自愈回退合理默认值（原厂词0.28，自定义词0.15） */
     ret = get_config("MAIN_WAKE_THRESH", g_main_wake_thresh, sizeof(g_main_wake_thresh));
     int ww_commas = count_char_in_str(g_main_wake_word, ',');
     int th_commas = count_char_in_str(g_main_wake_thresh, ',');
     if (ret < 0 || !is_valid_thresh_str(g_main_wake_thresh) || (ww_commas == 0 && th_commas > 0))
     {
+        const char *safe_th = (strcmp(g_main_wake_word, "zhi ban zhi ban") == 0) ? "0.28" : "0.15";
         if (ret >= 0 && g_main_wake_thresh[0] != '\0')
         {
-            PLOG_W("WAKEUP", "持久化 MAIN_WAKE_THRESH 非法或不匹配([%s] vs [%s]), 重置为 0.5",
-                   g_main_wake_thresh, g_main_wake_word);
-            set_config("MAIN_WAKE_THRESH", "0.5", 4);
+            PLOG_W("WAKEUP", "持久化 MAIN_WAKE_THRESH 非法或不匹配([%s] vs [%s]), 重置为 %s",
+                   g_main_wake_thresh, g_main_wake_word, safe_th);
+            set_config("MAIN_WAKE_THRESH", safe_th, (int)strlen(safe_th) + 1);
             need_sync = 1;
         }
-        snprintf(g_main_wake_thresh, sizeof(g_main_wake_thresh), "0.5");
+        snprintf(g_main_wake_thresh, sizeof(g_main_wake_thresh), "%s", safe_th);
     }
 
     /* 校验并规整 DCHECK_CONFIG，防第三方固件写入非法字符 */
@@ -408,6 +409,7 @@ static int load_config(void)
 
             if (w_main[0])
             {
+                normalize_wake_pinyin(w_main);
                 if (!is_valid_wake_pinyin(w_main))
                 {
                     PLOG_W("WAKEUP", "wake_word.conf 中 main=[%s] 非纯拼音, 已拒绝应用", w_main);
@@ -415,22 +417,38 @@ static int load_config(void)
                 else
                 {
                     snprintf(g_main_wake_word, sizeof(g_main_wake_word), "%s", w_main);
-                    if (w_thresh[0] && is_valid_thresh_str(w_thresh))
-                        snprintf(g_main_wake_thresh, sizeof(g_main_wake_thresh), "%s", w_thresh);
-                    if (strcmp(g_main_wake_word, "zhi ban zhi ban") != 0 &&
-                        strstr(g_main_wake_word, "zhi ban zhi ban") == NULL)
+                    int is_stock = (strcmp(g_main_wake_word, "zhi ban zhi ban") == 0);
+                    const char *mth = (w_thresh[0] && is_valid_thresh_str(w_thresh))
+                                          ? w_thresh
+                                          : (is_stock ? "0.28"
+                                                      : ((g_main_wake_thresh[0] &&
+                                                          strcmp(g_main_wake_thresh, "0.5") != 0)
+                                                             ? g_main_wake_thresh
+                                                             : "0.15"));
+                    snprintf(g_main_wake_thresh, sizeof(g_main_wake_thresh), "%s", mth);
+                    const char *dchk = is_stock ? "1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"
+                                                : "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0";
+                    int rc_w = set_config("MAIN_WAKE_WORD", g_main_wake_word,
+                                          (int)strlen(g_main_wake_word) + 1);
+                    int rc_t = set_config("MAIN_WAKE_THRESH", g_main_wake_thresh,
+                                          (int)strlen(g_main_wake_thresh) + 1);
+                    int rc_d = set_config("DCHECK_CONFIG", dchk, (int)strlen(dchk) + 1);
+                    if (rc_w < 0 || rc_t < 0 || rc_d < 0)
                     {
-                        set_config("MAIN_WAKE_WORD", g_main_wake_word, (int)strlen(g_main_wake_word) + 1);
-                        const char *mth = g_main_wake_thresh[0] ? g_main_wake_thresh : "0.24";
-                        set_config("MAIN_WAKE_THRESH", mth, (int)strlen(mth) + 1);
-                        const char *dchk = "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0";
-                        set_config("DCHECK_CONFIG", dchk, (int)strlen(dchk) + 1);
-                        need_sync = 1;
+                        PLOG_W("WAKEUP", "set_config 写入主唤醒配置异常: word=%d thresh=%d dcheck=%d (main=[%s])",
+                               rc_w, rc_t, rc_d, g_main_wake_word);
                     }
+                    else
+                    {
+                        PLOG_I("WAKEUP", "已写入主唤醒配置: main=[%s] thresh=[%s] dcheck=[%s]",
+                               g_main_wake_word, g_main_wake_thresh, dchk);
+                    }
+                    need_sync = 1;
                 }
             }
             if (w_custom[0])
             {
+                normalize_wake_pinyin(w_custom);
                 if (!is_valid_wake_pinyin(w_custom))
                 {
                     PLOG_W("WAKEUP", "wake_word.conf 中 custom=[%s] 非纯拼音, 已拒绝应用", w_custom);
@@ -440,11 +458,26 @@ static int load_config(void)
                     snprintf(g_custom_wake_word, sizeof(g_custom_wake_word), "%s", w_custom);
                     if (w_cthresh[0] && is_valid_thresh_str(w_cthresh))
                         snprintf(g_custom_wake_thresh, sizeof(g_custom_wake_thresh), "%s", w_cthresh);
-                    set_config("CUSTOM_WAKE_WORD", g_custom_wake_word, (int)strlen(g_custom_wake_word) + 1);
-                    const char *cth = g_custom_wake_thresh[0] ? g_custom_wake_thresh : "0.28";
-                    set_config("CUSTOM_WAKE_THRESH", cth, (int)strlen(cth) + 1);
+                    const char *cth = g_custom_wake_thresh[0] ? g_custom_wake_thresh : "0.15";
+                    snprintf(g_custom_wake_thresh, sizeof(g_custom_wake_thresh), "%s", cth);
+                    int rc_cw = set_config("CUSTOM_WAKE_WORD", g_custom_wake_word,
+                                           (int)strlen(g_custom_wake_word) + 1);
+                    int rc_ct = set_config("CUSTOM_WAKE_THRESH", g_custom_wake_thresh,
+                                           (int)strlen(g_custom_wake_thresh) + 1);
+                    if (rc_cw < 0 || rc_ct < 0)
+                        PLOG_W("WAKEUP", "set_config 写入副唤醒词异常: word=%d thresh=%d", rc_cw, rc_ct);
                     need_sync = 1;
                 }
+            }
+            else if (g_custom_wake_word[0] != '\0')
+            {
+                PLOG_I("WAKEUP", "wake_word.conf 未配置 custom=, 清理残留 CUSTOM_WAKE_WORD([%s])",
+                       g_custom_wake_word);
+                g_custom_wake_word[0] = '\0';
+                g_custom_wake_thresh[0] = '\0';
+                set_config("CUSTOM_WAKE_WORD", "", 1);
+                set_config("CUSTOM_WAKE_THRESH", "", 1);
+                need_sync = 1;
             }
             PLOG_I("WAKEUP", "已加载 /var/upgrade/wake_word.conf: main=[%s] thresh=[%s] custom=[%s] cthresh=[%s]",
                    g_main_wake_word, g_main_wake_thresh, g_custom_wake_word, g_custom_wake_thresh);
