@@ -633,6 +633,37 @@ void api_server_check_commands(void)
         extern void platform_music_stop(void);
         platform_music_stop();
     }
+    else if (strcmp(cmd, "pause_music") == 0)
+    {
+        extern int platform_music_pause(void);
+        platform_music_pause();
+    }
+    else if (strcmp(cmd, "resume_music") == 0)
+    {
+        extern int platform_music_resume(void);
+        platform_music_resume();
+    }
+    else if (strcmp(cmd, "next_local") == 0)
+    {
+        extern int platform_music_play_local_next(char *out_name, size_t out_sz);
+        platform_music_play_local_next(NULL, 0);
+    }
+    else if (strcmp(cmd, "prev_local") == 0)
+    {
+        extern int platform_music_play_local_prev(char *out_name, size_t out_sz);
+        platform_music_play_local_prev(NULL, 0);
+    }
+    else if (strcmp(cmd, "music_mode") == 0)
+    {
+        int mode = 0;
+        const char *mp = strstr(json_str, "\"mode\"");
+        if (mp) {
+            mp = strchr(mp, ':');
+            if (mp) mode = atoi(mp + 1);
+        }
+        extern void platform_music_set_mode(int mode);
+        platform_music_set_mode(mode);
+    }
     else if (strcmp(cmd, "poweroff") == 0)
     {
         /* 电池插件低电自护: 原生低电链实测不触发(2026-08-30 深放3.12V硬断电),

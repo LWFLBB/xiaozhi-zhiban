@@ -89,7 +89,8 @@ static void *s_mp_lib;
 static mp_open_fn s_f_open;
 static mp_set_file_fn s_f_set;
 static mp_handle_fn s_f_play, s_f_stop, s_f_close;
-static mp_time_fn s_f_cur;
+static mp_handle_fn s_f_pause, s_f_resume;
+static mp_time_fn s_f_cur, s_f_total;
 
 static int mp_api_resolve(void)
 {
@@ -106,7 +107,10 @@ static int mp_api_resolve(void)
     s_f_play = (mp_handle_fn)dlsym(s_mp_lib, "mp_play");
     s_f_stop = (mp_handle_fn)dlsym(s_mp_lib, "mp_stop");
     s_f_close = (mp_handle_fn)dlsym(s_mp_lib, "mp_close");
+    s_f_pause = (mp_handle_fn)dlsym(s_mp_lib, "mp_pause");
+    s_f_resume = (mp_handle_fn)dlsym(s_mp_lib, "mp_resume");
     s_f_cur = (mp_time_fn)dlsym(s_mp_lib, "mp_get_cur_time");
+    s_f_total = (mp_time_fn)dlsym(s_mp_lib, "mp_get_total_time");
     /* mp_get_total_time 已不用: 该值对 16kHz 单声道 mp3 偏短(4.0s 报 3.5s),
      * 详见 media_play_thread 停滞检测注释 */
     if (!s_f_open || !s_f_set || !s_f_play || !s_f_stop || !s_f_close)
@@ -225,6 +229,38 @@ static volatile int g_music_stop_req = 0;
 static volatile uint32_t g_music_gen = 0;
 static pthread_mutex_t g_mp_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+static volatile int g_local_paused = 0;
+static volatile int g_local_play_mode = 0; /* 0=order, 1=single, 2=random */
+static volatile int g_local_pause_req = 0;
+static volatile int g_local_resume_req = 0;
+static volatile int g_local_cur_ms = 0;
+static volatile int g_local_total_ms = 0;
+static char g_local_cur_path[384] = {0};
+
+static void local_music_write_status(int playing)
+{
+    char esc[768];
+    size_t j = 0;
+    for (size_t i = 0; g_local_cur_path[i] && j + 2 < sizeof(esc); i++) {
+        char c = g_local_cur_path[i];
+        if (c == '"' || c == '\\') esc[j++] = '\\';
+        esc[j++] = c;
+    }
+    esc[j] = '\0';
+
+    FILE *f = fopen("/tmp/local_music_status.json.tmp", "w");
+    if (!f) return;
+    fprintf(f, "{\"playing\":%s,\"paused\":%s,\"mode\":%d,\"cur_ms\":%d,\"total_ms\":%d,\"path\":\"%s\"}\n",
+            playing ? "true" : "false",
+            g_local_paused ? "true" : "false",
+            (int)g_local_play_mode,
+            (int)g_local_cur_ms,
+            (int)g_local_total_ms,
+            esc);
+    fclose(f);
+    rename("/tmp/local_music_status.json.tmp", "/tmp/local_music_status.json");
+}
+
 int platform_music_is_playing(void)
 {
     return g_music_playing;
@@ -233,7 +269,19 @@ int platform_music_is_playing(void)
 void platform_music_stop(void)
 {
     g_music_stop_req = 1;
+    g_local_paused = 0;
+    g_local_pause_req = 0;
+    g_local_resume_req = 0;
+    g_local_cur_ms = 0;
     g_music_gen++;
+    local_music_write_status(0);
+}
+
+void platform_music_set_mode(int mode)
+{
+    if (mode < 0 || mode > 2) mode = 0;
+    g_local_play_mode = mode;
+    local_music_write_status(g_music_playing);
 }
 
 static void *alarm_ring_thread(void *arg)
@@ -1488,7 +1536,37 @@ typedef struct {
     char path[384];
 } local_music_ctx_t;
 
-static char g_local_cur_path[384] = {0};
+static int find_random_audio_in_dir(const char *cur_path, char *out_path, size_t out_sz)
+{
+    const char *sl = strrchr(cur_path, '/');
+    if (!sl || sl == cur_path) return -1;
+    char dir[256];
+    size_t dlen = (size_t)(sl - cur_path);
+    if (dlen >= sizeof(dir)) dlen = sizeof(dir) - 1;
+    memcpy(dir, cur_path, dlen);
+    dir[dlen] = '\0';
+    const char *cur_base = sl + 1;
+
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    char items[64][160];
+    int cnt = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL && cnt < 64) {
+        if (!is_audio_file_name(ent->d_name)) continue;
+        snprintf(items[cnt], sizeof(items[cnt]), "%s", ent->d_name);
+        cnt++;
+    }
+    closedir(d);
+    if (cnt == 0) return -1;
+    unsigned int seed = (unsigned int)time(NULL) ^ (unsigned int)getpid();
+    int pick = (int)(rand_r(&seed) % (unsigned int)cnt);
+    if (cnt > 1 && strcmp(items[pick], cur_base) == 0) {
+        pick = (pick + 1) % cnt;
+    }
+    snprintf(out_path, out_sz, "%s/%s", dir, items[pick]);
+    return 0;
+}
 
 static void *local_music_thread(void *arg)
 {
@@ -1498,9 +1576,10 @@ static void *local_music_thread(void *arg)
     uint32_t gen = ctx->gen;
     free(ctx);
 
-    for (int track = 0; track < 50 && !g_music_stop_req && gen == g_music_gen; track++) {
+    for (int track = 0; track < 100 && !g_music_stop_req && gen == g_music_gen; track++) {
         if (access(cur_path, R_OK) != 0) break;
         if (mp_api_resolve() != 0) break;
+        int stopped_for_pause = 0;
         pthread_mutex_lock(&g_mp_mutex);
         if (!g_music_stop_req && gen == g_music_gen) {
             void *mp = s_f_open();
@@ -1509,11 +1588,69 @@ static void *local_music_thread(void *arg)
                 snprintf(furl, sizeof(furl), "file://%s", cur_path);
                 if (s_f_set(mp, furl) >= 0 && s_f_play(mp) >= 0) {
                     snprintf(g_local_cur_path, sizeof(g_local_cur_path), "%s", cur_path);
-                    PLOG_I("MUSIC", "本地起播: %s", cur_path);
+                    g_local_paused = 0;
+                    g_local_pause_req = 0;
+                    g_local_resume_req = 0;
+                    g_local_cur_ms = 0;
+                    g_local_total_ms = 0;
+                    if (s_f_total) {
+                        int tot = s_f_total(mp);
+                        if (tot > 0) g_local_total_ms = (tot < 1200) ? tot * 1000 : tot;
+                    }
+                    local_music_write_status(1);
+                    PLOG_I("MUSIC", "本地起播: %s (total_ms=%d)", cur_path, (int)g_local_total_ms);
+
+                    struct timespec ts_prev;
+                    clock_gettime(CLOCK_MONOTONIC, &ts_prev);
                     int prev_cur = -1, stagnant = 0;
-                    for (int i = 0; i < 3600 && !g_music_stop_req && gen == g_music_gen; i++) {
+                    int tick = 0;
+                    for (int i = 0; i < 7200 && !g_music_stop_req && gen == g_music_gen; i++) {
                         usleep(250 * 1000);
                         if (g_music_stop_req || gen != g_music_gen) break;
+
+                        struct timespec ts_now;
+                        clock_gettime(CLOCK_MONOTONIC, &ts_now);
+                        long dt_ms = (ts_now.tv_sec - ts_prev.tv_sec) * 1000L +
+                                     (ts_now.tv_nsec - ts_prev.tv_nsec) / 1000000L;
+                        ts_prev = ts_now;
+
+                        if (g_local_pause_req && !g_local_paused) {
+                            g_local_pause_req = 0;
+                            if (s_f_pause && s_f_resume) {
+                                s_f_pause(mp);
+                                g_local_paused = 1;
+                                local_music_write_status(1);
+                            } else {
+                                g_local_paused = 1;
+                                stopped_for_pause = 1;
+                                local_music_write_status(0);
+                                break;
+                            }
+                        }
+                        if (g_local_resume_req && g_local_paused) {
+                            g_local_resume_req = 0;
+                            if (s_f_resume) s_f_resume(mp);
+                            g_local_paused = 0;
+                            stagnant = 0;
+                            local_music_write_status(1);
+                        }
+
+                        if (g_local_paused) {
+                            if (++tick % 4 == 0) local_music_write_status(1);
+                            continue;
+                        }
+
+                        if (dt_ms > 0 && dt_ms < 2000) {
+                            g_local_cur_ms += (int)dt_ms;
+                        }
+                        if (s_f_total && g_local_total_ms <= 0) {
+                            int tot = s_f_total(mp);
+                            if (tot > 0) g_local_total_ms = (tot < 1200) ? tot * 1000 : tot;
+                        }
+                        if (++tick % 2 == 0) {
+                            local_music_write_status(1);
+                        }
+
                         if (!s_f_cur) continue;
                         int cur = s_f_cur(mp);
                         stagnant = (cur == prev_cur) ? stagnant + 1 : 0;
@@ -1527,17 +1664,51 @@ static void *local_music_thread(void *arg)
         }
         pthread_mutex_unlock(&g_mp_mutex);
 
+        if (stopped_for_pause) {
+            if (gen == g_music_gen) g_music_playing = 0;
+            return NULL;
+        }
         if (g_music_stop_req || gen != g_music_gen) break;
+
+        if (g_local_play_mode == 1) {
+            continue; /* 单曲循环 */
+        }
         char next_path[384];
-        if (find_next_audio_in_dir(cur_path, next_path, sizeof(next_path)) != 0 ||
-            strcmp(next_path, cur_path) == 0) {
+        int rc = (g_local_play_mode == 2)
+                 ? find_random_audio_in_dir(cur_path, next_path, sizeof(next_path))
+                 : find_next_audio_in_dir(cur_path, next_path, sizeof(next_path));
+        if (rc != 0 || (g_local_play_mode == 0 && strcmp(next_path, cur_path) == 0)) {
             break;
         }
         snprintf(cur_path, sizeof(cur_path), "%s", next_path);
     }
 
-    if (gen == g_music_gen) g_music_playing = 0;
+    if (gen == g_music_gen) {
+        g_music_playing = 0;
+        g_local_paused = 0;
+        local_music_write_status(0);
+    }
     return NULL;
+}
+
+int platform_music_pause(void)
+{
+    if (!g_music_playing || g_local_paused) return 0;
+    g_local_pause_req = 1;
+    return 0;
+}
+
+int platform_music_resume(void)
+{
+    if (g_music_playing && g_local_paused) {
+        g_local_resume_req = 1;
+        return 0;
+    }
+    if (!g_music_playing && g_local_cur_path[0]) {
+        g_local_paused = 0;
+        return platform_music_play_local(g_local_cur_path);
+    }
+    return -1;
 }
 
 int platform_music_play_local(const char *path)
@@ -1637,7 +1808,10 @@ int platform_music_play_local_next(char *out_name, size_t out_sz)
         return platform_music_play_local_auto("", out_name, out_sz);
     }
     char next_path[384];
-    if (find_next_audio_in_dir(g_local_cur_path, next_path, sizeof(next_path)) != 0) {
+    int rc = (g_local_play_mode == 2)
+             ? find_random_audio_in_dir(g_local_cur_path, next_path, sizeof(next_path))
+             : find_next_audio_in_dir(g_local_cur_path, next_path, sizeof(next_path));
+    if (rc != 0) {
         return platform_music_play_local_auto("", out_name, out_sz);
     }
     const char *sl = strrchr(next_path, '/');
