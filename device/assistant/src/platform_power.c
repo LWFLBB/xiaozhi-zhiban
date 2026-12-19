@@ -16,6 +16,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <netdb.h>
 #include <arpa/inet.h>
@@ -1695,26 +1696,6 @@ static void *local_music_thread(void *arg)
     return NULL;
 }
 
-int platform_music_pause(void)
-{
-    if (!g_music_playing || g_local_paused) return 0;
-    g_local_pause_req = 1;
-    return 0;
-}
-
-int platform_music_resume(void)
-{
-    if (g_music_playing && g_local_paused) {
-        g_local_resume_req = 1;
-        return 0;
-    }
-    if (!g_music_playing && g_local_cur_path[0]) {
-        g_local_paused = 0;
-        return platform_music_play_local(g_local_cur_path);
-    }
-    return -1;
-}
-
 int platform_music_play_local(const char *path)
 {
     if (!path || !path[0]) return -1;
@@ -1747,6 +1728,26 @@ int platform_music_play_local(const char *path)
     }
     pthread_attr_destroy(&attr);
     return 0;
+}
+
+int platform_music_pause(void)
+{
+    if (!g_music_playing || g_local_paused) return 0;
+    g_local_pause_req = 1;
+    return 0;
+}
+
+int platform_music_resume(void)
+{
+    if (g_music_playing && g_local_paused) {
+        g_local_resume_req = 1;
+        return 0;
+    }
+    if (!g_music_playing && g_local_cur_path[0]) {
+        g_local_paused = 0;
+        return platform_music_play_local(g_local_cur_path);
+    }
+    return -1;
 }
 
 int platform_music_play_local_auto(const char *keyword, char *out_name, size_t out_sz)

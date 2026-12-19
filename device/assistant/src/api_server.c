@@ -656,7 +656,7 @@ void api_server_check_commands(void)
     else if (strcmp(cmd, "music_mode") == 0)
     {
         int mode = 0;
-        const char *mp = strstr(json_str, "\"mode\"");
+        const char *mp = strstr(buf, "\"mode\"");
         if (mp) {
             mp = strchr(mp, ':');
             if (mp) mode = atoi(mp + 1);
