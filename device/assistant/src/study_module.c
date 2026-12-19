@@ -837,8 +837,19 @@ static void math_pick_from_cfg(const MathCfg *cfg, int *oa, int *ob, char *oop) 
         char op = avail[math_rand_range(0, navail - 1)];
         int a = 1, b = 1;
         if (op == '+') {
-            a = math_rand_range(lo, hi);
-            b = math_rand_range(lo, hi);
+            /* 严格保证「hi 以内加法」满足 a + b <= hi（如 10 以内加法不会出 8+9=17） */
+            if (lo * 2 <= hi) {
+                int sum = math_rand_range(lo * 2, hi);
+                int a_lo = (sum - hi > lo) ? (sum - hi) : lo;
+                int a_hi = (sum - lo < hi) ? (sum - lo) : hi;
+                if (a_hi < a_lo) a_hi = a_lo;
+                a = math_rand_range(a_lo, a_hi);
+                b = sum - a;
+            } else {
+                a = math_rand_range(lo, hi);
+                int b_hi = (hi > a) ? (hi - a) : 0;
+                b = math_rand_range(0, b_hi);
+            }
         } else if (op == '-') {
             a = math_rand_range(lo, hi);
             b = math_rand_range(lo, a);
@@ -913,8 +924,8 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
         write_card_json(jbuf);
 
         snprintf(out, out_sz,
-                 "已在屏幕展示全新数学题：%d %s %d 等于几？（当前家长设置范围：%d到%d）。请用欢快的语气把这道题念给%s，引导看屏幕算一算！",
-                 a, math_op_spoken(use_op), b, cfg.min_num, cfg.max_num, prof.child_name);
+                 "已在屏幕展示全新数学题：%d %s %d 等于几？（家长设定：%d以内，加减法结果严格不超过%d；下一题必须继续调用 action=\"next\"，不要自行编造题）。请用欢快的语气把这道题念给%s，引导看屏幕算一算！",
+                 a, math_op_spoken(use_op), b, cfg.max_num, cfg.max_num, prof.child_name);
         PLOG_I("STUDY", "math next -> %d%c%d=%d", a, use_op, b, ans);
         return 0;
     }
