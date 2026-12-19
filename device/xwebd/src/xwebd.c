@@ -2566,7 +2566,10 @@ static const char *study_resolve_path(const char *query) {
     if (strcmp(name, "poems") == 0)     return "/mnt/udisk/custom_poems.txt";
     if (strcmp(name, "poem_bank") == 0) return "/mnt/udisk/poem_bank.txt";
     if (strcmp(name, "poem_cfg") == 0)  return "/var/upgrade/poem_cfg.conf";
-    if (strcmp(name, "math_cfg") == 0)  return "/var/upgrade/math_cfg.conf";
+    if (strcmp(name, "math_cfg") == 0)     return "/var/upgrade/math_cfg.conf";
+    if (strcmp(name, "english") == 0)      return "/mnt/udisk/custom_english.txt";
+    if (strcmp(name, "english_bank") == 0) return "/mnt/udisk/english_bank.txt";
+    if (strcmp(name, "english_cfg") == 0)  return "/var/upgrade/english_cfg.conf";
     if (strcmp(name, "alarms") == 0)    return "/var/upgrade/alarms.conf";
     if (strcmp(name, "wake") == 0)      return "/var/upgrade/wake_word.conf";
     if (strcmp(name, "profile") == 0)   return "/var/upgrade/profile.conf";
@@ -2640,7 +2643,8 @@ static int handle_study_file(int client_fd, const char *method, const char *quer
         study_extract_name_param(query, fname, sizeof(fname));
         if ((strcmp(fname, "hanzi") == 0 || strcmp(fname, "poems") == 0 ||
              strcmp(fname, "math_cfg") == 0 || strcmp(fname, "poem_cfg") == 0 ||
-             strcmp(fname, "poem_bank") == 0) &&
+             strcmp(fname, "poem_bank") == 0 || strcmp(fname, "english") == 0 ||
+             strcmp(fname, "english_cfg") == 0 || strcmp(fname, "english_bank") == 0) &&
             !zb_is_pro_activated()) {
             return send_error(client_fd, 403, "Pro edition required");
         }

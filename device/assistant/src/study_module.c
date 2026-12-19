@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1367,5 +1369,357 @@ int study_poem_exec(const char *action, const char *title, const char *author,
                  use_title, use_author, use_lines, use_mean, use_hl, prof.child_name);
     }
     PLOG_I("STUDY", "poem %s -> %s (hl=%d, reveal=%d)", action ? action : "show", use_title, use_hl, use_reveal);
+    return 0;
+}
+
+/* ==================== 小学英语课标分级单词卡 (self.study.english) ==================== */
+#define EN_CFG_PATH      "/var/upgrade/english_cfg.conf"
+#define EN_CFG_TMP       "/var/upgrade/english_cfg.conf.tmp"
+#define EN_BUILTIN_PATH  "/mnt/udisk/english_bank.txt"
+#define EN_CUSTOM_PATH   "/mnt/udisk/custom_english.txt"
+#define EN_BUILTIN_CAP   (96 * 1024)
+#define EN_CUSTOM_CAP    (64 * 1024)
+
+typedef struct {
+    char word[32];
+    char split[48];
+    char ipa[40];
+    char cn[32];
+    char en_ex[96];
+    char cn_ex[96];
+    char level[12];
+    char topic[24];
+    int is_custom;
+} EnWordBuf;
+
+static void en_safe_copy(char *dst, size_t dst_sz, const char *src)
+{
+    if (!dst || dst_sz == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t i = 0;
+    while (src[i] && i + 1 < dst_sz) {
+        unsigned char c = (unsigned char)src[i];
+        size_t cl = 1;
+        if ((c & 0xE0) == 0xC0) cl = 2;
+        else if ((c & 0xF0) == 0xE0) cl = 3;
+        else if ((c & 0xF8) == 0xF0) cl = 4;
+        if (i + cl >= dst_sz) break;
+        size_t k;
+        bool ok = true;
+        for (k = 1; k < cl; k++) {
+            if (((unsigned char)src[i + k] & 0xC0) != 0x80) { ok = false; break; }
+        }
+        if (!ok) { i++; continue; }
+        for (k = 0; k < cl; k++) dst[i + k] = src[i + k];
+        i += cl;
+    }
+    dst[i] = '\0';
+}
+
+static void en_trim_str(char *s)
+{
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n')) {
+        s[--n] = '\0';
+    }
+    char *p = s;
+    while (*p == ' ' || *p == '\t') p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+}
+
+static bool en_valid_word_chars(const char *w)
+{
+    size_t n = strlen(w);
+    if (n == 0 || n > 31) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)w[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == ' ' || c == '-' || c == '\'' || c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static bool en_parse_line(const char *raw, int is_custom, EnWordBuf *out)
+{
+    char line[360];
+    size_t i = 0, j = 0;
+    if ((unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF) {
+        i = 3;
+    }
+    while (raw[i] && j + 1 < sizeof(line)) {
+        if ((unsigned char)raw[i] == 0xEF && (unsigned char)raw[i + 1] == 0xBD && (unsigned char)raw[i + 2] == 0x9C) {
+            line[j++] = '|';
+            i += 3;
+        } else {
+            line[j++] = raw[i++];
+        }
+    }
+    line[j] = '\0';
+    en_trim_str(line);
+    if (!line[0] || line[0] == '#') return false;
+    for (const unsigned char *p = (const unsigned char *)line; *p; p++) {
+        if ((*p < 0x20 && *p != '\t') || *p == 0x7F) return false;
+    }
+    char *cols[8] = {0};
+    int nc = 0;
+    char *p = line;
+    cols[nc++] = p;
+    while (*p && nc < 8) {
+        if (*p == '|') { *p = '\0'; cols[nc++] = p + 1; }
+        p++;
+    }
+    for (int k = 0; k < nc; k++) en_trim_str(cols[k]);
+
+    const char *w = cols[0];
+    const char *sp = "", *ipa = "", *cn = "", *ex = "", *cex = "", *lv = "", *topic = "";
+    if (nc == 2) {
+        cn = cols[1];
+    } else if (nc >= 4) {
+        sp = cols[1];
+        ipa = cols[2];
+        cn = cols[3];
+        if (nc >= 5) ex = cols[4];
+        if (nc >= 6) cex = cols[5];
+        if (nc >= 7) lv = cols[6];
+        if (nc >= 8) topic = cols[7];
+    } else {
+        return false;
+    }
+    if (!en_valid_word_chars(w) || !cn[0]) return false;
+
+    memset(out, 0, sizeof(*out));
+    en_safe_copy(out->word, sizeof(out->word), w);
+    en_safe_copy(out->split, sizeof(out->split), sp[0] ? sp : w);
+    en_safe_copy(out->ipa, sizeof(out->ipa), ipa);
+    en_safe_copy(out->cn, sizeof(out->cn), cn);
+    en_safe_copy(out->en_ex, sizeof(out->en_ex), ex);
+    en_safe_copy(out->cn_ex, sizeof(out->cn_ex), cex);
+    out->is_custom = is_custom;
+    if (strcmp(lv, "L1") == 0 || strcmp(lv, "L2") == 0 || strcmp(lv, "L3") == 0) {
+        en_safe_copy(out->level, sizeof(out->level), lv);
+    } else {
+        en_safe_copy(out->level, sizeof(out->level), is_custom ? "自定" : "L2");
+    }
+    en_safe_copy(out->topic, sizeof(out->topic), topic[0] ? topic : (is_custom ? "自定义" : "核心词"));
+    return true;
+}
+
+static void en_load_cfg(char *lv_out, size_t lv_sz)
+{
+    snprintf(lv_out, lv_sz, "all");
+    FILE *f = fopen(EN_CFG_PATH, "r");
+    if (!f) return;
+    char line[64];
+    while (fgets(line, sizeof(line), f)) {
+        en_trim_str(line);
+        if (strncmp(line, "level=", 6) == 0) {
+            const char *v = line + 6;
+            if (strcmp(v, "L1") == 0 || strcmp(v, "L2") == 0 || strcmp(v, "L3") == 0 ||
+                strcmp(v, "custom") == 0 || strcmp(v, "all") == 0) {
+                snprintf(lv_out, lv_sz, "%s", v);
+            }
+        }
+    }
+    fclose(f);
+}
+
+static void en_save_cfg(const char *lv)
+{
+    const char *use = "all";
+    if (lv && (strcasecmp(lv, "L1") == 0 || strcmp(lv, "1") == 0)) use = "L1";
+    else if (lv && (strcasecmp(lv, "L2") == 0 || strcmp(lv, "2") == 0)) use = "L2";
+    else if (lv && (strcasecmp(lv, "L3") == 0 || strcmp(lv, "3") == 0)) use = "L3";
+    else if (lv && (strcasecmp(lv, "custom") == 0 || strcmp(lv, "4") == 0)) use = "custom";
+    FILE *f = fopen(EN_CFG_TMP, "w");
+    if (!f) return;
+    fprintf(f, "level=%s\n", use);
+    fclose(f);
+    rename(EN_CFG_TMP, EN_CFG_PATH);
+}
+
+static bool en_match_lv(const EnWordBuf *it, const char *lv)
+{
+    if (!lv || !lv[0] || strcasecmp(lv, "all") == 0) return true;
+    if (strcasecmp(lv, "custom") == 0) return it->is_custom != 0;
+    return strcasecmp(it->level, lv) == 0;
+}
+
+static int en_scan_file(const char *path, size_t max_bytes, int is_custom,
+                        const char *lv, const char *target_word,
+                        int pick_idx, EnWordBuf *picked, int *total_io)
+{
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size <= 0 || (size_t)st.st_size > max_bytes) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char raw[360];
+    int found_exact = 0;
+    EnWordBuf tmp;
+    while (fgets(raw, sizeof(raw), f)) {
+        if (!en_parse_line(raw, is_custom, &tmp)) continue;
+        if (target_word && target_word[0]) {
+            if (strcasecmp(tmp.word, target_word) == 0) {
+                *picked = tmp;
+                found_exact = 1;
+                break;
+            }
+            continue;
+        }
+        if (!en_match_lv(&tmp, lv)) continue;
+        if (*total_io == pick_idx) *picked = tmp;
+        (*total_io)++;
+    }
+    fclose(f);
+    return found_exact;
+}
+
+static int g_en_voice_idx = 0;
+
+int study_english_exec(const char *action, const char *word, const char *level,
+                       int quiz, char *out, size_t out_sz)
+{
+    if (!zb_is_pro_activated()) {
+        snprintf(out, out_sz, "请先激活学习版（Pro）后再使用英语单词卡哦。");
+        return 0;
+    }
+
+    StudyProfile prof;
+    profile_load(&prof);
+    StudyLedger l;
+    ledger_load(&l);
+    long ts = (long)time(NULL);
+
+    if (action && strcmp(action, "close") == 0) {
+        char jbuf[128];
+        snprintf(jbuf, sizeof(jbuf), "{\"mode\":\"none\",\"ts\":%ld}\n", ts);
+        write_card_json(jbuf);
+        snprintf(out, out_sz, "已关闭英语单词卡，回到桌面时钟。");
+        return 0;
+    }
+
+    if (action && strcmp(action, "level") == 0) {
+        en_save_cfg(level);
+        g_en_voice_idx = 0;
+        char cur_lv[16];
+        en_load_cfg(cur_lv, sizeof(cur_lv));
+        snprintf(out, out_sz, "已将英语单词分级切换为 %s，接下来喊“下一个单词”就会从这一级出题。", cur_lv);
+        PLOG_I("STUDY", "english level -> %s", cur_lv);
+        return 0;
+    }
+
+    char active_lv[16];
+    if (level && level[0]) {
+        en_safe_copy(active_lv, sizeof(active_lv), level);
+        if (strcasecmp(active_lv, "1") == 0) snprintf(active_lv, sizeof(active_lv), "L1");
+        else if (strcasecmp(active_lv, "2") == 0) snprintf(active_lv, sizeof(active_lv), "L2");
+        else if (strcasecmp(active_lv, "3") == 0) snprintf(active_lv, sizeof(active_lv), "L3");
+    } else {
+        en_load_cfg(active_lv, sizeof(active_lv));
+    }
+
+    EnWordBuf picked;
+    memset(&picked, 0, sizeof(picked));
+    int total = 0;
+    int got = 0;
+
+    if (action && strcmp(action, "status") == 0) {
+        en_scan_file(EN_CUSTOM_PATH, EN_CUSTOM_CAP, 1, active_lv, NULL, -1, &picked, &total);
+        en_scan_file(EN_BUILTIN_PATH, EN_BUILTIN_CAP, 0, active_lv, NULL, -1, &picked, &total);
+        snprintf(out, out_sz, "当前英语分级为 %s，共 %d 个单词。累计已获得 %d 颗金星。",
+                 active_lv, total, l.stars);
+        return 0;
+    }
+
+    if (action && strcmp(action, "master") == 0) {
+        l.stars++;
+        ledger_touch_checkin(&l);
+        ledger_save(&l);
+        const char *mw = (word && word[0]) ? word : "这个单词";
+        char ew[48];
+        json_escape(mw, ew, sizeof(ew));
+        char jbuf[512];
+        snprintf(jbuf, sizeof(jbuf),
+                 "{\"mode\":\"reward\",\"ts\":%ld,\"title\":\"读得真棒！\","
+                 "\"sub\":\"掌握单词 %s  +1 颗金星\",\"stars\":%d,\"streak\":%d}\n",
+                 ts, ew, l.stars, l.streak);
+        write_card_json(jbuf);
+        snprintf(out, out_sz,
+                 "【请立刻大声读出结果页】太棒啦！学会单词 %s，奖励1颗金星，现在累计%d颗金星啦！"
+                 "读完后热情问%s：“还要继续学下一个英语单词吗？”"
+                 "若说要/继续，立刻调用 self.study.english(action=\"next\")；若说不学了，调用 self.study.english(action=\"close\")。",
+                 mw, l.stars, prof.child_name);
+        return 0;
+    }
+
+    /* 先统计数量（用于 next 轮转与 idx/total 显示） */
+    if (word && word[0]) {
+        got = en_scan_file(EN_CUSTOM_PATH, EN_CUSTOM_CAP, 1, "all", word, -1, &picked, &total);
+        if (!got) got = en_scan_file(EN_BUILTIN_PATH, EN_BUILTIN_CAP, 0, "all", word, -1, &picked, &total);
+    }
+
+    int idx_show = 0;
+    if (!got) {
+        en_scan_file(EN_CUSTOM_PATH, EN_CUSTOM_CAP, 1, active_lv, NULL, -1, &picked, &total);
+        en_scan_file(EN_BUILTIN_PATH, EN_BUILTIN_CAP, 0, active_lv, NULL, -1, &picked, &total);
+        if (total <= 0) {
+            snprintf(active_lv, sizeof(active_lv), "all");
+            en_scan_file(EN_CUSTOM_PATH, EN_CUSTOM_CAP, 1, "all", NULL, -1, &picked, &total);
+            en_scan_file(EN_BUILTIN_PATH, EN_BUILTIN_CAP, 0, "all", NULL, -1, &picked, &total);
+        }
+        if (total > 0) {
+            int pick = g_en_voice_idx % total;
+            if (action && strcmp(action, "next") == 0) g_en_voice_idx = (pick + 1) % total;
+            int cur = 0;
+            en_scan_file(EN_CUSTOM_PATH, EN_CUSTOM_CAP, 1, active_lv, NULL, pick, &picked, &cur);
+            en_scan_file(EN_BUILTIN_PATH, EN_BUILTIN_CAP, 0, active_lv, NULL, pick, &picked, &cur);
+            idx_show = pick + 1;
+            got = picked.word[0] ? 1 : 0;
+        }
+    }
+
+    if (!got) {
+        snprintf(picked.word, sizeof(picked.word), "apple");
+        snprintf(picked.split, sizeof(picked.split), "ap·ple");
+        snprintf(picked.ipa, sizeof(picked.ipa), "/ˈæp.əl/");
+        snprintf(picked.cn, sizeof(picked.cn), "苹果");
+        snprintf(picked.en_ex, sizeof(picked.en_ex), "I like red apples.");
+        snprintf(picked.cn_ex, sizeof(picked.cn_ex), "我喜欢红苹果。");
+        snprintf(picked.level, sizeof(picked.level), "L1");
+        snprintf(picked.topic, sizeof(picked.topic), "水果食物");
+    }
+
+    int is_quiz = (quiz != 0) || (action && strcmp(action, "quiz") == 0);
+    char ew[48], esp[72], eipa[64], ecn[48], eex[128], ecex[128], elv[24], etp[48];
+    json_escape(picked.word, ew, sizeof(ew));
+    json_escape(picked.split, esp, sizeof(esp));
+    json_escape(picked.ipa, eipa, sizeof(eipa));
+    json_escape(picked.cn, ecn, sizeof(ecn));
+    json_escape(picked.en_ex, eex, sizeof(eex));
+    json_escape(picked.cn_ex, ecex, sizeof(ecex));
+    json_escape(picked.level, elv, sizeof(elv));
+    json_escape(picked.topic, etp, sizeof(etp));
+
+    char jbuf[1024];
+    snprintf(jbuf, sizeof(jbuf),
+             "{\"mode\":\"english\",\"ts\":%ld,\"word\":\"%s\",\"split\":\"%s\","
+             "\"ipa\":\"%s\",\"cn\":\"%s\",\"en_ex\":\"%s\",\"cn_ex\":\"%s\","
+             "\"level\":\"%s\",\"topic\":\"%s\",\"quiz\":%d,\"idx\":%d,\"total\":%d,"
+             "\"stars\":%d,\"streak\":%d}\n",
+             ts, ew, esp, eipa, ecn, eex, ecex, elv, etp, is_quiz ? 1 : 0,
+             idx_show, total, l.stars, l.streak);
+    write_card_json(jbuf);
+
+    if (is_quiz) {
+        snprintf(out, out_sz,
+                 "已在屏幕开启英语考一考：%s（%s，%s）。中文和例句关键词已隐藏，请读出单词并问%s这是什么意思！",
+                 picked.word, picked.ipa, picked.level, prof.child_name);
+    } else {
+        snprintf(out, out_sz,
+                 "已在屏幕展示英语单词：%s（拼读 %s，音标 %s，中文：%s，例句：%s %s，分级 %s）。请用自然拼读慢速领读一遍，再请%s跟读！",
+                 picked.word, picked.split, picked.ipa, picked.cn, picked.en_ex, picked.cn_ex,
+                 picked.level, prof.child_name);
+    }
+    PLOG_I("STUDY", "english %s -> %s (%s, quiz=%d)", action ? action : "show", picked.word, picked.level, is_quiz);
     return 0;
 }

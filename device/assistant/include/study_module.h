@@ -58,4 +58,16 @@ int study_poem_exec(const char *action, const char *title, const char *author,
                     const char *lines, const char *meaning, int highlight, int reveal,
                     char *out, size_t out_sz);
 
+/**
+ * @brief 处理小学英语课标分级单词卡 MCP 工具 (self.study.english)
+ * @param action  "next" | "show" | "quiz" | "master" | "level" | "status" | "close"
+ * @param word    指定单词（可空）
+ * @param level   可选分级筛选 "all" | "L1" | "L2" | "L3" | "custom"
+ * @param quiz    1=考一考模式(隐藏中文并挖空例句), 0=学习模式
+ * @param out     返回给大模型的文本结果
+ * @param out_sz  缓冲区大小
+ */
+int study_english_exec(const char *action, const char *word, const char *level,
+                       int quiz, char *out, size_t out_sz);
+
 #endif /* STUDY_MODULE_H */
