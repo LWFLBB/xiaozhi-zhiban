@@ -56,7 +56,66 @@ static int g_malls_mode = 0;
 static volatile wakeup_module_t *g_wakeup_mod = NULL;
 
 /**
- * @brief 检查唤醒词是否为合法纯 ASCII 拼音词条（禁止中文 UTF-8/特殊字符传入 DUILite）
+ * @brief 检查字符串是否为纯数字 ASCII（用于 DUI_AI_PRODUCT_ID 等字段防污染）
+ */
+static int is_digits_ascii(const char *s)
+{
+    if (!s || !s[0])
+        return 0;
+    for (size_t i = 0; s[i]; i++)
+    {
+        if (s[i] < '0' || s[i] > '9')
+            return 0;
+    }
+    return 1;
+}
+
+/**
+ * @brief 去除字符串首尾空格/逗号并将 ASCII 大写转为小写（规整唤醒词）
+ */
+static void normalize_wake_pinyin(char *s)
+{
+    if (!s || !s[0])
+        return;
+    size_t len = strlen(s);
+    size_t start = 0;
+    while (start < len && (s[start] == ' ' || s[start] == '\t' || s[start] == ','))
+        start++;
+    while (len > start && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == ','))
+        len--;
+    size_t out = 0;
+    int prev_space = 0;
+    for (size_t i = start; i < len; i++)
+    {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 'A' && c <= 'Z')
+            c = (unsigned char)(c - 'A' + 'a');
+        if (c == ' ' || c == '\t')
+        {
+            if (prev_space) continue;
+            s[out++] = ' ';
+            prev_space = 1;
+        }
+        else
+        {
+            s[out++] = (char)c;
+            prev_space = 0;
+        }
+    }
+    s[out] = '\0';
+}
+
+static int count_char_in_str(const char *s, char target)
+{
+    int cnt = 0;
+    if (!s) return 0;
+    for (const char *p = s; *p; p++)
+        if (*p == target) cnt++;
+    return cnt;
+}
+
+/**
+ * @brief 检查唤醒词是否为合法纯 ASCII 小写拼音词条（禁止中文 UTF-8/特殊字符传入 DUILite）
  */
 static int is_valid_wake_pinyin(const char *s)
 {
@@ -213,12 +272,13 @@ static int load_config(void)
     int ret;
     int need_sync = 0;
 
-    /* 读取产品ID，缺失或非法时使用默认值 */
+    /* 读取产品ID，缺失或被第三方固件写脏（非纯数字）时自愈回退默认值 */
     ret = get_config("DUI_AI_PRODUCT_ID", g_product_id, sizeof(g_product_id));
-    if (ret < 0 || g_product_id[0] == '\0' || !is_printable_ascii(g_product_id))
+    if (ret < 0 || g_product_id[0] == '\0' || !is_digits_ascii(g_product_id))
     {
         if (ret >= 0 && g_product_id[0] != '\0')
         {
+            PLOG_W("WAKEUP", "持久化 DUI_AI_PRODUCT_ID 非法([%s]), 自愈重置为 278577032", g_product_id);
             set_config("DUI_AI_PRODUCT_ID", "278577032", 10);
             need_sync = 1;
         }
@@ -230,8 +290,10 @@ static int load_config(void)
     if (ret < 0 || !is_printable_ascii(g_device_id))
         g_device_id[0] = '\0';
 
-    /* 读取主唤醒词，严防中文/脏值传入 libduilite_fespl.so 引发空指针崩溃 */
+    /* 读取主唤醒词，严防中文/脏值/异常格式传入 libduilite_fespl.so 引发空指针崩溃 */
     ret = get_config("MAIN_WAKE_WORD", g_main_wake_word, sizeof(g_main_wake_word));
+    if (ret >= 0 && g_main_wake_word[0] != '\0')
+        normalize_wake_pinyin(g_main_wake_word);
     if (ret >= 0 && g_main_wake_word[0] != '\0' && !is_valid_wake_pinyin(g_main_wake_word))
     {
         PLOG_W("WAKEUP", "检测到持久化 MAIN_WAKE_WORD 非法([%s]), 自动自愈重置为 zhi ban zhi ban",
@@ -249,17 +311,44 @@ static int load_config(void)
         snprintf(g_main_wake_word, sizeof(g_main_wake_word), "zhi ban zhi ban");
     }
 
-    /* 读取主唤醒词阈值，缺失或非法时使用默认 0.5 */
+    /* 读取主唤醒词阈值，缺失/非法/与唤醒词个数不匹配时自愈回退默认 0.5 */
     ret = get_config("MAIN_WAKE_THRESH", g_main_wake_thresh, sizeof(g_main_wake_thresh));
-    if (ret < 0 || !is_valid_thresh_str(g_main_wake_thresh))
+    int ww_commas = count_char_in_str(g_main_wake_word, ',');
+    int th_commas = count_char_in_str(g_main_wake_thresh, ',');
+    if (ret < 0 || !is_valid_thresh_str(g_main_wake_thresh) || (ww_commas == 0 && th_commas > 0))
     {
         if (ret >= 0 && g_main_wake_thresh[0] != '\0')
         {
-            PLOG_W("WAKEUP", "持久化 MAIN_WAKE_THRESH 非法([%s]), 重置为 0.5", g_main_wake_thresh);
+            PLOG_W("WAKEUP", "持久化 MAIN_WAKE_THRESH 非法或不匹配([%s] vs [%s]), 重置为 0.5",
+                   g_main_wake_thresh, g_main_wake_word);
             set_config("MAIN_WAKE_THRESH", "0.5", 4);
             need_sync = 1;
         }
         snprintf(g_main_wake_thresh, sizeof(g_main_wake_thresh), "0.5");
+    }
+
+    /* 校验并规整 DCHECK_CONFIG，防第三方固件写入非法字符 */
+    {
+        char dchk_buf[64] = {0};
+        int dret = get_config("DCHECK_CONFIG", dchk_buf, sizeof(dchk_buf));
+        if (dret >= 0 && dchk_buf[0] != '\0')
+        {
+            int dchk_ok = 1;
+            for (size_t i = 0; dchk_buf[i]; i++)
+            {
+                char dc = dchk_buf[i];
+                if (dc != '0' && dc != '1' && dc != ',') { dchk_ok = 0; break; }
+            }
+            if (!dchk_ok)
+            {
+                const char *safe_dchk = (strcmp(g_main_wake_word, "zhi ban zhi ban") == 0)
+                                            ? "1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"
+                                            : "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0";
+                PLOG_W("WAKEUP", "持久化 DCHECK_CONFIG 非法([%s]), 自愈重置为 %s", dchk_buf, safe_dchk);
+                set_config("DCHECK_CONFIG", safe_dchk, (int)strlen(safe_dchk) + 1);
+                need_sync = 1;
+            }
+        }
     }
 
     /* 读取并校验可选的自定义唤醒词和本地命令词配置 */

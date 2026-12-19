@@ -61,8 +61,9 @@ else
     log_msg "First boot detected, crash counter: 0"
 fi
 
-# 标记本次启动已发生（供下次启动判断）
+# 标记本次启动已发生并强制落盘（防 10 秒内复位丢计数）
 touch "$BOOT_HAPPENED"
+sync
 
 # --- 第2步：判断是否触发紧急回退 ---
 if [ "$count" -ge "$MAX_CRASHES" ]; then
@@ -83,13 +84,16 @@ if [ "$count" -ge "$MAX_CRASHES" ]; then
         rm -f "$XWEBD_BIN"
     fi
 
-    rm -f /var/upgrade/sair 2>/dev/null
+    # 仅清除 /var/upgrade 下的第三方/定制覆盖副本，绝对不动原厂 /usr/bin/poweron
+    rm -f /var/upgrade/sair /var/upgrade/launcher /var/upgrade/launcher_new /var/upgrade/poweron 2>/dev/null
+    rm -f /var/upgrade/manager /var/upgrade/wifiNetd /var/upgrade/msg_server /var/upgrade/watchdog_guard.sh 2>/dev/null
     log_msg "Removed custom sair, Manager will fall back to /usr/bin/sair via PATH"
 
     rm -f /var/upgrade/xwebd_old /var/upgrade/xwebd_new 2>/dev/null
     rm -f /var/upgrade/sair_old /var/upgrade/sair_new 2>/dev/null
-    rm -f /var/upgrade/xwebd_persist.conf 2>/dev/null
-    rm -f /var/upgrade/sair_boot.log /var/upgrade/xiaozhi.log 2>/dev/null
+    rm -f /var/upgrade/xwebd_persist.conf /var/upgrade/wake_word.conf 2>/dev/null
+    rm -f /var/upgrade/*.bin /var/upgrade/lib*.so 2>/dev/null
+    rm -f /var/upgrade/sair_boot.log /var/upgrade/xiaozhi.log /var/upgrade/crash.log /var/upgrade/charge_log.csv* 2>/dev/null
     rm -rf /dev/shm/sair* /dev/shm/xwebd* 2>/dev/null
 
     printf '#!/bin/sh\nbusybox telnetd -p 23 -l /bin/sh\nif [ -x /var/upgrade/xwebd ]; then cd /var/upgrade && ./xwebd -d; fi\n/var/upgrade/boot_watchdog.sh\n' > /var/upgrade/test.sh
@@ -103,6 +107,7 @@ if [ "$count" -ge "$MAX_CRASHES" ]; then
 
     count=0
     echo "$count" > "$CRASH_COUNT_FILE"
+    sync
 
     log_msg "Recovery complete, will boot with original firmware"
 fi
@@ -113,4 +118,4 @@ fi
 # 快速重启场景：几秒内重启 → 标记不会创建 → 计数器+1
 # 慢速重启场景：50秒后看门狗重启 → 50 < 120 → 标记不会创建 → 计数器+1
 # 正常运行：超过120秒 → 标记创建 → 下次启动时计数器清零
-(sleep "$ALIVE_SECONDS" && touch "$ALIVE_MARKER") &
+(sleep "$ALIVE_SECONDS" && touch "$ALIVE_MARKER" && sync) &

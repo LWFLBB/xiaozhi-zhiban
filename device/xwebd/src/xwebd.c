@@ -2376,7 +2376,14 @@ static void do_upload_raw_child(int client_fd, const char *filename, int content
         total_read += n;
     }
 
+    fsync(tmp_fd);
     close(tmp_fd);
+
+    if (total_read != content_length) {
+        remove(tmp_path);
+        send_error(client_fd, 400, "Incomplete upload");
+        _exit(1);
+    }
 
     char final_path[PATH_MAX];
     snprintf(final_path, sizeof(final_path), "%s/%s", XWEBD_BASE_DIR, filename);
@@ -2415,9 +2422,15 @@ static int handle_upload_raw(int client_fd, const char *content_type, int conten
 
     pid_t existing = g_upload_pid;
     if (existing > 0) {
-        char check[64];
-        snprintf(check, sizeof(check), "/proc/%d/comm", existing);
-        if (access(check, F_OK) == 0) return send_error(client_fd, 503, "Upload in progress");
+        pid_t wp = waitpid(existing, NULL, WNOHANG);
+        if (wp == existing || (wp < 0 && errno == ECHILD)) {
+            g_upload_pid = 0;
+        } else {
+            char check[64];
+            snprintf(check, sizeof(check), "/proc/%d/comm", existing);
+            if (access(check, F_OK) == 0) return send_error(client_fd, 503, "Upload in progress");
+            g_upload_pid = 0;
+        }
     }
 
     char filename[256] = "";
@@ -2464,9 +2477,15 @@ static int handle_upload(int client_fd, const char *content_type, int content_le
 
     pid_t existing = g_upload_pid;
     if (existing > 0) {
-        char check[64];
-        snprintf(check, sizeof(check), "/proc/%d/comm", existing);
-        if (access(check, F_OK) == 0) return send_error(client_fd, 503, "Upload in progress");
+        pid_t wp = waitpid(existing, NULL, WNOHANG);
+        if (wp == existing || (wp < 0 && errno == ECHILD)) {
+            g_upload_pid = 0;
+        } else {
+            char check[64];
+            snprintf(check, sizeof(check), "/proc/%d/comm", existing);
+            if (access(check, F_OK) == 0) return send_error(client_fd, 503, "Upload in progress");
+            g_upload_pid = 0;
+        }
     }
 
     const char *boundary = NULL;
@@ -2519,17 +2538,38 @@ static int send_all(int fd, const void *buf, size_t len) {
     return 0;
 }
 
+static int study_extract_name_param(const char *query, char *out, size_t out_sz) {
+    if (!query || !out || out_sz == 0) return 0;
+    out[0] = '\0';
+    const char *p = query;
+    while (*p) {
+        if (strncmp(p, "name=", 5) == 0 && (p == query || p[-1] == '&')) {
+            p += 5;
+            size_t j = 0;
+            while (*p && *p != '&' && j + 1 < out_sz)
+                out[j++] = *p++;
+            out[j] = '\0';
+            return j > 0;
+        }
+        p = strchr(p, '&');
+        if (!p) break;
+        p++;
+    }
+    return 0;
+}
+
 static const char *study_resolve_path(const char *query) {
-    if (!query) return NULL;
-    if (strstr(query, "name=ledger"))  return "/var/upgrade/study_ledger.conf";
-    if (strstr(query, "name=hanzi"))   return "/mnt/udisk/custom_hanzi.txt";
-    if (strstr(query, "name=poems"))     return "/mnt/udisk/custom_poems.txt";
-    if (strstr(query, "name=poem_bank")) return "/mnt/udisk/poem_bank.txt";
-    if (strstr(query, "name=poem_cfg"))  return "/var/upgrade/poem_cfg.conf";
-    if (strstr(query, "name=math_cfg"))  return "/var/upgrade/math_cfg.conf";
-    if (strstr(query, "name=alarms"))   return "/var/upgrade/alarms.conf";
-    if (strstr(query, "name=wake"))    return "/var/upgrade/wake_word.conf";
-    if (strstr(query, "name=profile")) return "/var/upgrade/profile.conf";
+    char name[32];
+    if (!study_extract_name_param(query, name, sizeof(name))) return NULL;
+    if (strcmp(name, "ledger") == 0)    return "/var/upgrade/study_ledger.conf";
+    if (strcmp(name, "hanzi") == 0)     return "/mnt/udisk/custom_hanzi.txt";
+    if (strcmp(name, "poems") == 0)     return "/mnt/udisk/custom_poems.txt";
+    if (strcmp(name, "poem_bank") == 0) return "/mnt/udisk/poem_bank.txt";
+    if (strcmp(name, "poem_cfg") == 0)  return "/var/upgrade/poem_cfg.conf";
+    if (strcmp(name, "math_cfg") == 0)  return "/var/upgrade/math_cfg.conf";
+    if (strcmp(name, "alarms") == 0)    return "/var/upgrade/alarms.conf";
+    if (strcmp(name, "wake") == 0)      return "/var/upgrade/wake_word.conf";
+    if (strcmp(name, "profile") == 0)   return "/var/upgrade/profile.conf";
     return NULL;
 }
 
@@ -2596,8 +2636,11 @@ static int handle_study_file(int client_fd, const char *method, const char *quer
     }
 
     if (strcmp(method, "POST") == 0) {
-        if ((strstr(query, "name=hanzi") || strstr(query, "name=poems") ||
-             strstr(query, "name=math_cfg") || strstr(query, "name=poem_cfg")) &&
+        char fname[32];
+        study_extract_name_param(query, fname, sizeof(fname));
+        if ((strcmp(fname, "hanzi") == 0 || strcmp(fname, "poems") == 0 ||
+             strcmp(fname, "math_cfg") == 0 || strcmp(fname, "poem_cfg") == 0 ||
+             strcmp(fname, "poem_bank") == 0) &&
             !zb_is_pro_activated()) {
             return send_error(client_fd, 403, "Pro edition required");
         }

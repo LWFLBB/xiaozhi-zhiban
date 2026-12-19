@@ -327,24 +327,35 @@ static bool zb_ed25519_verify(const zb_u8 sig[64], const zb_u8 *msg, size_t mlen
 }
 
 /* ==================== 设备机器码与本地授权校验 ==================== */
-static void zb_get_machine_id(char *out, size_t out_sz) {
-    char clean[16] = "000000000000";
+static bool zb_read_valid_mac(char clean[13]) {
+    memcpy(clean, "000000000000", 13);
     const char *paths[2] = { "/sys/class/net/wlan0/address", "/sys/class/net/eth0/address" };
     for (int p = 0; p < 2; p++) {
         FILE *f = fopen(paths[p], "r");
         if (!f) continue;
         char raw[64] = {0};
         if (fgets(raw, sizeof(raw), f)) {
+            char tmp[13] = {0};
             int j = 0;
             for (int i = 0; raw[i] && j < 12; i++) {
                 char c = raw[i];
                 if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
-                if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) clean[j++] = c;
+                if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) tmp[j++] = c;
             }
-            if (j == 12) { clean[12] = '\0'; fclose(f); break; }
+            if (j == 12 && strcmp(tmp, "000000000000") != 0) {
+                memcpy(clean, tmp, 13);
+                fclose(f);
+                return true;
+            }
         }
         fclose(f);
     }
+    return false;
+}
+
+static void zb_get_machine_id(char *out, size_t out_sz) {
+    char clean[13];
+    zb_read_valid_mac(clean);
     uint32_t h = 2166136261u;
     for (int i = 0; i < 12; i++) {
         h ^= (uint8_t)clean[i];
@@ -401,18 +412,30 @@ static bool zb_verify_license_token(const char *token, const char *machine_id) {
 static bool zb_is_pro_activated(void) {
     static time_t last_mtime = 0;
     static ino_t last_ino = 0;
+    static char last_mid[32] = {0};
     static bool cached_ok = false;
     struct stat st;
     if (stat(ZB_LICENSE_FILE, &st) != 0) {
-        last_mtime = 0; last_ino = 0; cached_ok = false;
+        last_mtime = 0; last_ino = 0; last_mid[0] = '\0'; cached_ok = false;
         return false;
     }
-    if (st.st_mtime == last_mtime && st.st_ino == last_ino) {
+
+    char clean[13];
+    bool mac_ready = zb_read_valid_mac(clean);
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < 12; i++) {
+        h ^= (uint8_t)clean[i];
+        h *= 16777619u;
+    }
+    char mid[32];
+    snprintf(mid, sizeof(mid), "ZB-%08X", h);
+    if (mac_ready &&
+        st.st_mtime == last_mtime &&
+        st.st_ino == last_ino &&
+        last_mid[0] != '\0' &&
+        strcmp(mid, last_mid) == 0) {
         return cached_ok;
     }
-    last_mtime = st.st_mtime;
-    last_ino = st.st_ino;
-    cached_ok = false;
 
     FILE *f = fopen(ZB_LICENSE_FILE, "r");
     if (!f) return false;
@@ -421,10 +444,14 @@ static bool zb_is_pro_activated(void) {
     fclose(f);
     buf[n] = '\0';
 
-    char mid[32];
-    zb_get_machine_id(mid, sizeof(mid));
-    cached_ok = zb_verify_license_token(buf, mid);
-    return cached_ok;
+    bool ok = zb_verify_license_token(buf, mid);
+    if (mac_ready || ok) {
+        last_mtime = st.st_mtime;
+        last_ino = st.st_ino;
+        snprintf(last_mid, sizeof(last_mid), "%s", mid);
+        cached_ok = ok;
+    }
+    return ok;
 }
 
 #endif /* ZHIBAN_LICENSE_H */

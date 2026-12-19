@@ -154,11 +154,10 @@ void use_limit_init(void)
      * 误开/唤醒全拦. 值域校验不过即重置默认并落盘覆盖脏值 */
     if (g_ul.enable != 0 && g_ul.enable != 1)
     {
-        /* 非01脏值按"非0即开"语义归一(2026-10-09 实测 enable=10):
-         * 重置为0会违背用户已开启的意图, 归一为1保留开启状态 */
-        PLOG_W("UL", "ENABLE 脏值(%d), 归一为1并落盘", g_ul.enable);
-        g_ul.enable = 1;
-        cfg_set_int(UL_KEY_ENABLE, 1);
+        /* 跨固件/脏值自愈：非 0/1 垃圾值统一重置为 0（安全关闭限时），避免误锁用户 */
+        PLOG_W("UL", "ENABLE 脏值(%d), 重置为0并落盘", g_ul.enable);
+        g_ul.enable = 0;
+        cfg_set_int(UL_KEY_ENABLE, 0);
         dirty = 1;
     }
     if (minutes < 0 || minutes > 24 * 60)
