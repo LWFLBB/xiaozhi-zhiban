@@ -9,11 +9,11 @@
 #
 # 工作原理（不依赖系统时钟）：
 #   1. 每次启动时，检查"存活标记"是否存在
-#      - 存活标记在上次启动后由延迟任务创建（启动120秒后）
-#      - 如果存活标记不存在，说明上次启动存活不到120秒 → 短命启动
+#      - 存活标记在上次启动后由延迟任务创建（启动 ALIVE_SECONDS 秒且 sair 进程仍存活）
+#      - 如果存活标记不存在，说明上次启动存活不到 ALIVE_SECONDS 秒或 sair 根本没跑起来 → 短命启动
 #   2. 短命启动计数器累加
-#   3. 计数器达到阈值(3次连续短命) → 触发回退
-#   4. 正常启动（存活超过120秒）→ 计数器清零
+#   3. 计数器达到阈值(MAX_CRASHES 次连续短命) → 触发回退
+#   4. 正常启动（存活超过 ALIVE_SECONDS 秒且 sair 在运行）→ 计数器清零
 #
 # 优势：完全不依赖 date/RTC/uptime 时钟，只依赖文件是否存在
 
@@ -45,7 +45,7 @@ log_msg() {
 #   D. GRACEFUL_MARKER存在(软件重启/关机前写入) → 正常重启，计数器清零
 
 if [ -f "$GRACEFUL_MARKER" ]; then
-    rm -f "$GRACEFUL_MARKER"
+    rm -f "$GRACEFUL_MARKER" "$ALIVE_MARKER"
     count=0
     echo "$count" > "$CRASH_COUNT_FILE"
     log_msg "Graceful reboot marker found, crash counter reset to 0"
@@ -67,6 +67,7 @@ elif [ -f "$BOOT_HAPPENED" ]; then
     echo "$count" > "$CRASH_COUNT_FILE"
     log_msg "Last boot was short-lived, crash counter: $count"
 else
+    rm -f "$ALIVE_MARKER"
     count=0
     echo "$count" > "$CRASH_COUNT_FILE"
     log_msg "First boot detected, crash counter: 0"
@@ -124,6 +125,7 @@ if [ "$count" -ge "$MAX_CRASHES" ]; then
 
     count=0
     echo "$count" > "$CRASH_COUNT_FILE"
+    rm -f /var/upgrade/.boot_nosair_count 2>/dev/null
     sync
 
     log_msg "Recovery complete, will boot with original firmware"
@@ -134,5 +136,37 @@ fi
 # 如果设备在 ALIVE_SECONDS 内重启，标记不会被创建 → 下次启动检测到短命
 # 快速重启场景：几秒内重启 → 标记不会创建 → 计数器+1
 # 慢速重启场景：50秒后看门狗重启 → 50 < 120 → 标记不会创建 → 计数器+1
-# 正常运行：超过120秒 → 标记创建 → 下次启动时计数器清零
-(sleep "$ALIVE_SECONDS" && touch "$ALIVE_MARKER" && sync) &
+# 正常运行：超过 ALIVE_SECONDS 且 sair 进程存活 → 标记创建 → 下次启动时计数器清零
+#
+# 关键补充：只按开机时长判定会把「sair 秒退/文件损坏导致设备活着但静音」误判成健康启动，
+# 于是看门狗永远不会触发回退。这里在写存活标记前必须确认 sair 进程真实存在：
+#   存在 → 写 ALIVE_MARKER，清除 .boot_nosair_count
+#   不存在 → 不写 ALIVE_MARKER，主动 reboot，让下次启动把本次计为短命启动，
+#            连续 MAX_CRASHES 次后由第2步回退原厂（.boot_nosair_count 同步累计）。
+sair_alive() {
+    pidof sair >/dev/null 2>&1 && return 0
+    ps w 2>/dev/null | grep -q '[s]air' && return 0
+    ps 2>/dev/null | grep -q '[s]air' && return 0
+    return 1
+}
+
+(
+    sleep "$ALIVE_SECONDS"
+    if sair_alive; then
+        rm -f /var/upgrade/.boot_nosair_count 2>/dev/null
+        touch "$ALIVE_MARKER"
+        sync
+    else
+        log_msg "ALIVE_CHECK_FAILED: sair not running after ${ALIVE_SECONDS}s, boot is unhealthy"
+        nosair=$(cat /var/upgrade/.boot_nosair_count 2>/dev/null)
+        case "$nosair" in
+            ''|*[!0-9]*) nosair=0 ;;
+        esac
+        nosair=$((nosair + 1))
+        echo "$nosair" > /var/upgrade/.boot_nosair_count
+        echo "NO_SAIR: time=${ALIVE_SECONDS}s, nosair_count=$nosair" >> "$RECOVERY_LOG"
+        sync
+        # 主动重启让第2步累计短命启动计数，达到 MAX_CRASHES 后回退原厂
+        reboot 2>/dev/null || busybox reboot 2>/dev/null || true
+    fi
+) &
