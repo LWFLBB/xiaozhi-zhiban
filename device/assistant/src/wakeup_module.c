@@ -20,6 +20,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <errno.h>
 
 /* 产品ID，用于DUI平台识别 */
 static char g_product_id[64] = {0};
@@ -370,6 +371,56 @@ static int parse_thresh_milli(const char *s)
 }
 
 /**
+ * @brief 按唤醒词类型校正阈值（纯整数比较，避免软/硬浮点 ABI 风险）
+ *
+ * 规则：
+ *  - 阈值缺失或无法解析：回退推荐值
+ *  - 非原厂自定义词：> 0.22 一律降到推荐值(0.13/0.14)，否则会出现"必须靠近大声喊才醒"
+ *  - 原厂词「zhi ban zhi ban」：> 0.35 限幅回 0.28
+ *  - 任意词 < 0.06 抬到 0.08，避免满屋误唤醒
+ *
+ * @param word    生效的唤醒词（用于判断是否原厂词及声学特征）
+ * @param in      输入阈值字符串（可为空/非法）
+ * @param out     输出缓冲区，始终写入最终采用的阈值字符串
+ * @param out_sz  输出缓冲区大小
+ * @return 1=已修正，0=输入值合法且无需修改
+ */
+static int normalize_wake_thresh(const char *word, const char *in, char *out, size_t out_sz)
+{
+    int is_stock = (word && strcmp(word, "zhi ban zhi ban") == 0);
+    const char *rec = recommended_wake_thresh(word);
+    int tv = parse_thresh_milli(in);
+
+    if (!in || !in[0] || tv < 0)
+    {
+        snprintf(out, out_sz, "%s", rec);
+        return 1;
+    }
+    if (tv < 60)
+    {
+        snprintf(out, out_sz, "0.08");
+        return (strcmp(in, "0.08") != 0);
+    }
+    if (is_stock)
+    {
+        if (tv > 350)
+        {
+            snprintf(out, out_sz, "%s", rec);
+            return (strcmp(in, rec) != 0);
+        }
+        snprintf(out, out_sz, "%s", in);
+        return 0;
+    }
+    if (tv > 220)
+    {
+        snprintf(out, out_sz, "%s", rec);
+        return (strcmp(in, rec) != 0);
+    }
+    snprintf(out, out_sz, "%s", in);
+    return 0;
+}
+
+/**
  * @brief 检查唤醒阈值字符串是否为合法纯 ASCII 格式
  */
 static int is_valid_thresh_str(const char *s)
@@ -420,16 +471,36 @@ static int is_printable_ascii(const char *s)
  */
 static int resolve_resource_path(char *path, int path_size)
 {
+    char name[256];
     char temp[512];
 
-    /* 已经是绝对路径，直接返回 */
+    /* 已经是绝对路径：若指向 /var/upgrade 残留，而原厂资源目录存在同名文件，则强制改用原厂资源。
+     * 第三方固件/旧刷机包可能在 /var/upgrade 残留旧版本或损坏的 wakeup.bin / vad / aec / uda，
+     * 一旦被优先加载，libsair_asr 初始化会持续失败，表现为"刷完任何版本都无法唤醒"，
+     * 因此资源解析必须以原厂 /usr/local/resource/duilite 为准。 */
     if (path[0] == '/')
     {
+        if (strncmp(path, "/var/upgrade/", 13) == 0)
+        {
+            const char *base = path + 13;
+            if (strchr(base, '/') == NULL)
+            {
+                snprintf(temp, sizeof(temp), "/usr/local/resource/duilite/%s", base);
+                if (access(temp, R_OK) == 0)
+                {
+                    PLOG_W("WAKEUP", "资源配置指向升级目录残留 [%s], 改用原厂资源 [%s]", path, temp);
+                    strncpy(path, temp, path_size - 1);
+                    path[path_size - 1] = '\0';
+                    return 0;
+                }
+            }
+        }
         return 0;
     }
 
-    /* 优先从升级目录查找 */
-    snprintf(temp, sizeof(temp), "/var/upgrade/%s", path);
+    /* 相对资源名：优先原厂资源目录，仅在原厂目录缺失时才回退 /var/upgrade */
+    snprintf(name, sizeof(name), "%s", path);
+    snprintf(temp, sizeof(temp), "/usr/local/resource/duilite/%s", name);
     if (access(temp, R_OK) == 0)
     {
         strncpy(path, temp, path_size - 1);
@@ -437,8 +508,7 @@ static int resolve_resource_path(char *path, int path_size)
         return 0;
     }
 
-    /* 其次从默认资源目录查找 */
-    snprintf(temp, sizeof(temp), "/usr/local/resource/duilite/%s", path);
+    snprintf(temp, sizeof(temp), "/var/upgrade/%s", name);
     if (access(temp, R_OK) == 0)
     {
         strncpy(path, temp, path_size - 1);
@@ -451,40 +521,41 @@ static int resolve_resource_path(char *path, int path_size)
 }
 
 /**
- * @brief 读取并校验资源路径，若指向不存在文件或含非法字符则回退默认路径并修复持久化配置
+ * @brief 读取并校验资源路径，始终规整为原厂绝对路径并写回持久化配置
  */
 static void load_or_heal_res_path(const char *cfg_key, char *path, int path_size,
                                   const char *fallback_abs, int *need_sync)
 {
-    int had_dirty = 0;
+    char orig[256] = {0};
+    int ret;
     path[0] = '\0';
-    int ret = get_config(cfg_key, path, path_size);
+    ret = get_config(cfg_key, path, path_size);
     if (ret >= 0 && path[0] != '\0')
     {
+        snprintf(orig, sizeof(orig), "%s", path);
         if (!is_printable_ascii(path))
         {
-            had_dirty = 1;
             path[0] = '\0';
         }
         else
         {
             resolve_resource_path(path, path_size);
             if (access(path, R_OK) != 0)
-            {
-                had_dirty = 1;
                 path[0] = '\0';
-            }
         }
     }
     if (path[0] == '\0')
     {
         snprintf(path, (size_t)path_size, "%s", fallback_abs);
-        if (had_dirty)
-        {
-            PLOG_W("WAKEUP", "持久化资源配置 %s 无效, 已自愈回退为 %s", cfg_key, fallback_abs);
-            set_config(cfg_key, fallback_abs, (int)strlen(fallback_abs) + 1);
+        PLOG_W("WAKEUP", "持久化资源配置 %s 缺失或无效([%s]), 已回退为 %s", cfg_key, orig, fallback_abs);
+        if (set_config(cfg_key, path, (int)strlen(path) + 1) >= 0)
             *need_sync = 1;
-        }
+    }
+    else if (strcmp(orig, path) != 0)
+    {
+        PLOG_W("WAKEUP", "持久化资源配置 %s 已规整: [%s] -> [%s]", cfg_key, orig, path);
+        if (set_config(cfg_key, path, (int)strlen(path) + 1) >= 0)
+            *need_sync = 1;
     }
 }
 
@@ -552,10 +623,10 @@ static int load_config(void)
         need_sync = 1;
     }
 
-    /* 读取主唤醒词阈值，缺失/非法/含逗号时自愈回退推荐默认值 */
+    /* 读取主唤醒词阈值，缺失/非法/含逗号时自愈回退推荐默认值；可用但过高/过低时自动校正 */
     ret = get_config("MAIN_WAKE_THRESH", g_main_wake_thresh, sizeof(g_main_wake_thresh));
     int th_commas = count_char_in_str(g_main_wake_thresh, ',');
-    if (ret < 0 || !is_valid_thresh_str(g_main_wake_thresh) || th_commas > 0)
+    if (ret < 0 || th_commas > 0 || parse_thresh_milli(g_main_wake_thresh) < 0)
     {
         const char *safe_th = recommended_wake_thresh(g_main_wake_word);
         PLOG_W("WAKEUP", "持久化 MAIN_WAKE_THRESH 缺失或非法([%s]), 重置为 %s",
@@ -563,6 +634,18 @@ static int load_config(void)
         set_config("MAIN_WAKE_THRESH", safe_th, (int)strlen(safe_th) + 1);
         need_sync = 1;
         snprintf(g_main_wake_thresh, sizeof(g_main_wake_thresh), "%s", safe_th);
+    }
+    else
+    {
+        char fixed_th[16] = {0};
+        if (normalize_wake_thresh(g_main_wake_word, g_main_wake_thresh, fixed_th, sizeof(fixed_th)))
+        {
+            PLOG_W("WAKEUP", "持久化 MAIN_WAKE_THRESH=[%s] 不适合唤醒词[%s], 自动校正为 %s",
+                   g_main_wake_thresh, g_main_wake_word, fixed_th);
+            set_config("MAIN_WAKE_THRESH", fixed_th, (int)strlen(fixed_th) + 1);
+            need_sync = 1;
+            snprintf(g_main_wake_thresh, sizeof(g_main_wake_thresh), "%s", fixed_th);
+        }
     }
 
     /* 校验并规整 MAJOR_CONFIG 与 DCHECK_CONFIG，确保与 1 主词 + 15 命令词长度严格对齐 */
@@ -626,13 +709,25 @@ static int load_config(void)
     int cthresh_key_exists = (get_config("CUSTOM_WAKE_THRESH", g_custom_wake_thresh, sizeof(g_custom_wake_thresh)) != -1);
     if (custom_key_exists || cthresh_key_exists)
     {
-        if (g_custom_wake_thresh[0] == '\0' || !is_valid_thresh_str(g_custom_wake_thresh) ||
-            count_char_in_str(g_custom_wake_thresh, ',') > 0)
+        if (g_custom_wake_thresh[0] == '\0' || count_char_in_str(g_custom_wake_thresh, ',') > 0 ||
+            parse_thresh_milli(g_custom_wake_thresh) < 0)
         {
             const char *safe_cth = g_main_wake_thresh[0] ? g_main_wake_thresh : recommended_wake_thresh(g_main_wake_word);
             snprintf(g_custom_wake_thresh, sizeof(g_custom_wake_thresh), "%s", safe_cth);
             set_config("CUSTOM_WAKE_THRESH", g_custom_wake_thresh, (int)strlen(g_custom_wake_thresh) + 1);
             need_sync = 1;
+        }
+        else
+        {
+            char fixed_cth[16] = {0};
+            const char *cw_for_th = g_custom_wake_word[0] ? g_custom_wake_word : g_main_wake_word;
+            if (normalize_wake_thresh(cw_for_th, g_custom_wake_thresh, fixed_cth, sizeof(fixed_cth)))
+            {
+                PLOG_W("WAKEUP", "持久化 CUSTOM_WAKE_THRESH=[%s] 自动校正为 %s", g_custom_wake_thresh, fixed_cth);
+                snprintf(g_custom_wake_thresh, sizeof(g_custom_wake_thresh), "%s", fixed_cth);
+                set_config("CUSTOM_WAKE_THRESH", g_custom_wake_thresh, (int)strlen(g_custom_wake_thresh) + 1);
+                need_sync = 1;
+            }
         }
     }
     if (get_config("LOCAL_COMMAND_WORD", g_local_command_word, sizeof(g_local_command_word)) < 0 ||
@@ -702,32 +797,20 @@ static int load_config(void)
                         PLOG_I("WAKEUP", "wake_word.conf 唤醒词自动规整纠偏: [%s] -> [%s]", raw_in, w_main);
                     snprintf(g_main_wake_word, sizeof(g_main_wake_word), "%s", w_main);
                     int is_stock = (strcmp(g_main_wake_word, "zhi ban zhi ban") == 0);
-                    /* 阈值只取 conf 里显式写的合法单值；未写/非法时按音节声学特征智能推荐默认阈值 */
-                    int wth_ok = (w_thresh[0] && is_valid_thresh_str(w_thresh) &&
-                                  count_char_in_str(w_thresh, ',') == 0);
-                    char clamped_th[16] = {0};
+                    /* 阈值只取 conf 里显式写的合法单值；未写/非法时按音节声学特征智能推荐默认阈值。
+                     * 高于自定义词上限(0.22)的值会被自动降回推荐灵敏度，避免"必须靠近大声喊才醒"。 */
+                    int wth_ok = (w_thresh[0] && count_char_in_str(w_thresh, ',') == 0 &&
+                                  parse_thresh_milli(w_thresh) >= 0);
+                    char fixed_th[16] = {0};
                     const char *mth = recommended_wake_thresh(g_main_wake_word);
                     if (wth_ok)
                     {
-                        int tv_milli = parse_thresh_milli(w_thresh);
-                        if (!is_stock && tv_milli > 350)
+                        if (normalize_wake_thresh(g_main_wake_word, w_thresh, fixed_th, sizeof(fixed_th)))
                         {
-                            PLOG_W("WAKEUP", "自定义唤醒词阈值 %s 过高(>0.35 会导致无法唤醒或需极大声), 自动限幅为 0.22", w_thresh);
-                            snprintf(clamped_th, sizeof(clamped_th), "0.22");
-                            mth = clamped_th;
+                            PLOG_W("WAKEUP", "wake_word.conf 阈值 %s 不适合唤醒词[%s], 自动校正为 %s",
+                                   w_thresh, g_main_wake_word, fixed_th);
                         }
-                        else if (tv_milli >= 0 && tv_milli < 60)
-                        {
-                            snprintf(clamped_th, sizeof(clamped_th), "0.08");
-                            mth = clamped_th;
-                        }
-                        else
-                        {
-                            if (!is_stock && tv_milli > 220)
-                                PLOG_W("WAKEUP", "自定义唤醒词阈值 %s 偏高(>0.22), 若需大声才醒建议调低至 %s",
-                                       w_thresh, recommended_wake_thresh(g_main_wake_word));
-                            mth = w_thresh;
-                        }
+                        mth = fixed_th;
                     }
                     snprintf(g_main_wake_thresh, sizeof(g_main_wake_thresh), "%s", mth);
                     const char *dchk = is_stock ? "1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"
@@ -750,6 +833,7 @@ static int load_config(void)
                     need_sync = 1;
                 }
             }
+            int custom_valid = 0;
             if (w_custom[0])
             {
                 normalize_wake_pinyin(w_custom);
@@ -759,9 +843,17 @@ static int load_config(void)
                 }
                 else
                 {
+                    custom_valid = 1;
                     snprintf(g_custom_wake_word, sizeof(g_custom_wake_word), "%s", w_custom);
-                    if (w_cthresh[0] && is_valid_thresh_str(w_cthresh) && count_char_in_str(w_cthresh, ',') == 0)
-                        snprintf(g_custom_wake_thresh, sizeof(g_custom_wake_thresh), "%s", w_cthresh);
+                    char fixed_cth[16] = {0};
+                    if (w_cthresh[0] && count_char_in_str(w_cthresh, ',') == 0 &&
+                        parse_thresh_milli(w_cthresh) >= 0)
+                    {
+                        if (normalize_wake_thresh(g_custom_wake_word, w_cthresh, fixed_cth, sizeof(fixed_cth)))
+                            PLOG_W("WAKEUP", "wake_word.conf 中 custom_thresh=%s 已自动校正为 %s",
+                                   w_cthresh, fixed_cth);
+                        snprintf(g_custom_wake_thresh, sizeof(g_custom_wake_thresh), "%s", fixed_cth);
+                    }
                     else
                         snprintf(g_custom_wake_thresh, sizeof(g_custom_wake_thresh), "%s",
                                  recommended_wake_thresh(g_custom_wake_word));
@@ -774,11 +866,13 @@ static int load_config(void)
                     need_sync = 1;
                 }
             }
-            else if (custom_key_exists || cthresh_key_exists)
+            if (!custom_valid && (custom_key_exists || cthresh_key_exists))
             {
                 /* libsair_asr.so 只要检测到 CUSTOM_WAKE_WORD 键存在(!=-1)就会传给 DUILite，
-                 * 写 "" 会导致 SIGSEGV；改为同步镜像当前主唤醒词，避免残留旧词或空词条崩溃。 */
-                PLOG_I("WAKEUP", "wake_word.conf 未配置 custom=, 将已存在的 CUSTOM_WAKE_WORD 同步为主唤醒词([%s])",
+                 * 写 "" 会导致 SIGSEGV；未配置 custom= 或 custom= 非法被拒时都必须把持久化
+                 * CUSTOM_WAKE_WORD/THRESH 强制镜像为当前主唤醒词，防残留旧词/脏词条导致
+                 * 重启后 ASR 初始化失败或唤醒词与界面显示不一致。 */
+                PLOG_I("WAKEUP", "wake_word.conf 未配置有效 custom=, 将已存在的 CUSTOM_WAKE_WORD 同步为主唤醒词([%s])",
                        g_main_wake_word);
                 snprintf(g_custom_wake_word, sizeof(g_custom_wake_word), "%s", g_main_wake_word);
                 snprintf(g_custom_wake_thresh, sizeof(g_custom_wake_thresh), "%s", g_main_wake_thresh);
@@ -1080,6 +1174,7 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
     strncpy(asr_cfg.dcheck_config, g_dcheck_config, sizeof(asr_cfg.dcheck_config) - 1);
     asr_cfg.malls_mode = g_malls_mode;
 
+    int used_stock_fallback = 0;
     mod->asr_handle = mod->f_asr_init(&asr_cfg);
     if (!mod->asr_handle)
     {
@@ -1101,6 +1196,20 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
             strncpy(asr_cfg.custom_wake_word, g_custom_wake_word, sizeof(asr_cfg.custom_wake_word) - 1);
             strncpy(asr_cfg.custom_wake_thresh, g_custom_wake_thresh, sizeof(asr_cfg.custom_wake_thresh) - 1);
         }
+        /* 同步内存中的资源路径为原厂绝对路径（防止残留 /var/upgrade 资源继续被使用） */
+        snprintf(g_wakeup_res_path, sizeof(g_wakeup_res_path), "%s", "/usr/local/resource/duilite/wakeup.bin");
+        snprintf(g_vad_res_path, sizeof(g_vad_res_path), "%s", "/usr/local/resource/duilite/vad_bnn.bin");
+        snprintf(g_aec_res_path, sizeof(g_aec_res_path), "%s", "/usr/local/resource/duilite/AEC_ch3-2-ch2_1ref_common_20181226_v0.9.4.bin");
+        snprintf(g_uda_res_path, sizeof(g_uda_res_path), "%s", "/usr/local/resource/duilite/UDA_asr_ch2_2_ch2_40mm_20181226_v1.1.0.8_wkppost1_asrpost0_v2.bin");
+        memset(asr_cfg.wakeup_res_path, 0, sizeof(asr_cfg.wakeup_res_path));
+        memset(asr_cfg.vad_res_path, 0, sizeof(asr_cfg.vad_res_path));
+        memset(asr_cfg.aec_res_path, 0, sizeof(asr_cfg.aec_res_path));
+        memset(asr_cfg.uda_res_path, 0, sizeof(asr_cfg.uda_res_path));
+        strncpy(asr_cfg.wakeup_res_path, g_wakeup_res_path, sizeof(asr_cfg.wakeup_res_path) - 1);
+        strncpy(asr_cfg.vad_res_path, g_vad_res_path, sizeof(asr_cfg.vad_res_path) - 1);
+        strncpy(asr_cfg.aec_res_path, g_aec_res_path, sizeof(asr_cfg.aec_res_path) - 1);
+        strncpy(asr_cfg.uda_res_path, g_uda_res_path, sizeof(asr_cfg.uda_res_path) - 1);
+        used_stock_fallback = 1;
         mod->asr_handle = mod->f_asr_init(&asr_cfg);
     }
     if (!mod->asr_handle)
@@ -1109,6 +1218,18 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
         dlclose(mod->asr_lib);
         mod->asr_lib = NULL;
         return -1;
+    }
+    if (used_stock_fallback)
+    {
+        /* 回退原厂词后必须移除失效的 wake_word.conf：否则每次开机都会重复读取同一份
+         * 导致引擎初始化失败的配置，界面还显示自定义唤醒提示，用户喊自定义词永远没反应。 */
+        if (access("/var/upgrade/wake_word.conf", F_OK) == 0)
+        {
+            if (unlink("/var/upgrade/wake_word.conf") == 0)
+                PLOG_W("WAKEUP", "已移除导致ASR初始化失败的 /var/upgrade/wake_word.conf, 后续重启以原厂唤醒词[zhi ban zhi ban]为准");
+            else
+                PLOG_W("WAKEUP", "移除 /var/upgrade/wake_word.conf 失败: %s", strerror(errno));
+        }
     }
     PLOG_I("WAKEUP", "asr_engine_init成功, handle=%p", mod->asr_handle);
 
@@ -1296,6 +1417,12 @@ int wakeup_reset_to_stock(void)
     const char *def_cmd = "sheng yin da yi dian,sheng yin xiao yi dian,shang yi shou,xia yi shou,ji xv bo fang,zan ting bo fang,xun huan bo fang,dan qv xun huan,sui ji bo fang,bang wo shou cang,qv xiao shou cang,sheng yin tiao dao zui da,sheng yin tiao dao zui xiao,bo fang ge qv,ting zhi bo fang";
     const char *def_cmd_th = "0.26,0.20,0.44,0.44,0.34,0.38,0.36,0.22,0.30,0.28,0.24,0.32,0.34,0.36,0.26";
 
+    const char *stock_wakeup = "/usr/local/resource/duilite/wakeup.bin";
+    const char *stock_vad = "/usr/local/resource/duilite/vad_bnn.bin";
+    const char *stock_aec = "/usr/local/resource/duilite/AEC_ch3-2-ch2_1ref_common_20181226_v0.9.4.bin";
+    const char *stock_uda = "/usr/local/resource/duilite/UDA_asr_ch2_2_ch2_40mm_20181226_v1.1.0.8_wkppost1_asrpost0_v2.bin";
+    const char *stock_malls = "/usr/local/resource/duilite/wakeup_in_malls.bin";
+
     set_config("DUI_AI_PRODUCT_ID", "278577032", 10);
     set_config("MAIN_WAKE_WORD", stock_w, (int)strlen(stock_w) + 1);
     set_config("MAIN_WAKE_THRESH", stock_t, (int)strlen(stock_t) + 1);
@@ -1303,12 +1430,13 @@ int wakeup_reset_to_stock(void)
     set_config("DCHECK_CONFIG", stock_d, (int)strlen(stock_d) + 1);
     set_config("LOCAL_COMMAND_WORD", def_cmd, (int)strlen(def_cmd) + 1);
     set_config("LOCAL_COMMAND_THRESH", def_cmd_th, (int)strlen(def_cmd_th) + 1);
-    set_config("DUILITE_WAKEUP_RES", "wakeup.bin", 11);
-    set_config("DUILITE_VAD_RES", "vad_bnn.bin", 12);
-    set_config("DUILITE_AEC_RES", "AEC_ch3-2-ch2_1ref_common_20181226_v0.9.4.bin", 46);
-    set_config("DUILITE_UDA_RES", "UDA_asr_ch2_2_ch2_40mm_20181226_v1.1.0.8_wkppost1_asrpost0_v2.bin", 66);
+    /* 写原厂资源的绝对路径：即使 /var/upgrade 残留第三方同名 .bin，也不会遮蔽原厂模型 */
+    set_config("DUILITE_WAKEUP_RES", stock_wakeup, (int)strlen(stock_wakeup) + 1);
+    set_config("DUILITE_VAD_RES", stock_vad, (int)strlen(stock_vad) + 1);
+    set_config("DUILITE_AEC_RES", stock_aec, (int)strlen(stock_aec) + 1);
+    set_config("DUILITE_UDA_RES", stock_uda, (int)strlen(stock_uda) + 1);
     set_config("MAIN_WAKE_THRESH_IN_MALLS", "0.32", 5);
-    set_config("DUILITE_WAKEUP_IN_MALLS_RES", "wakeup_in_malls.bin", 20);
+    set_config("DUILITE_WAKEUP_IN_MALLS_RES", stock_malls, (int)strlen(stock_malls) + 1);
 
     char tmp_cw[64] = {0};
     char tmp_ct[16] = {0};

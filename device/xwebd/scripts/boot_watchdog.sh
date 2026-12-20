@@ -69,6 +69,12 @@ sync
 if [ "$count" -ge "$MAX_CRASHES" ]; then
     log_msg "EMERGENCY: $count consecutive short-lived boots (threshold: $MAX_CRASHES)"
 
+    # 回退原厂前先将独立 nand0p3 唤醒配置恢复为「智伴智伴」，防止回退原厂后因旧自定义词失聪
+    # 必须在删除 /var/upgrade/sair 之前执行（否则下面 rm 后此调用永远不会生效）
+    if [ -x /var/upgrade/sair ] && strings /var/upgrade/sair 2>/dev/null | grep -q '__WAKE_RESET_OK__'; then
+        /var/upgrade/sair --reset-wake >/dev/null 2>&1 || true
+    fi
+
     if [ -f "$SAIR_WRAPPER" ]; then
         log_msg "Removing $SAIR_WRAPPER"
         rm -f "$SAIR_WRAPPER"
