@@ -2496,6 +2496,19 @@ static void check_timeouts(app_context_t *app)
             int wifi_ok = config_manager_check_wifi();
             PLOG_I("ACT", "WiFi状态: %s ota_done=%d ota_config=%d",
                    wifi_ok ? "已连接" : "未连接", app->ota_done, app->ota_config_received);
+            if (wifi_ok && app->ota_done && !app->ota_config_received &&
+                (now - app->last_activation_retry_ms >= 15000))
+            {
+                app->last_activation_retry_ms = now;
+                PLOG_I("ACT", "WiFi已就绪但OTA配置未获取, 自动重试OTA激活检查...");
+                config_manager_check_activation(&app->config);
+                api_server_write_status();
+                if (app->config.has_ws_config)
+                {
+                    app->ota_config_received = 1;
+                    app->needs_activation = app->config.needs_activation;
+                }
+            }
             if (wifi_ok && app->ota_done && app->ota_config_received)
             {
                 PLOG_I("ACT", "OTA完成且配置已获取, 转换到 Idle");
@@ -2616,25 +2629,56 @@ static void process_pending_wakeup(app_context_t *app)
         return;
     }
 
-    /* 已在活跃会话中，忽略唤醒 */
-    if (state == kStateListening || state == kStateConnecting)
+    /* 已在活跃会话或初始化/清理过渡态中，忽略唤醒 */
+    if (state == kStateListening || state == kStateConnecting ||
+        state == kStateStarting || state == kStateCleaning)
     {
-        PLOG_D("WAKEUP", "在活跃会话状态 %s 中忽略唤醒", state_machine_get_state_name(state));
+        PLOG_D("WAKEUP", "在状态 %s 中忽略唤醒", state_machine_get_state_name(state));
         return;
     }
 
-    /* OTA配置未就绪，忽略唤醒 */
-    if (!app->ota_config_received)
-    {
-        PLOG_W("WAKEUP", "忽略唤醒 - OTA配置尚未获取");
-        return;
-    }
+    /* 任何有效语音唤醒首先点亮屏幕（即使当前离线或尚未获取OTA配置） */
+    display_ctrl_note_activity();
 
-    /* WiFi未连接时忽略唤醒，避免无网络时反复尝试连接 */
+    /* WiFi未连接时：给予明确离线唤醒反馈（亮屏 + 本地提示音），不再静默装死 */
     if (!config_manager_check_wifi())
     {
-        PLOG_W("WAKEUP", "忽略唤醒 - WiFi未连接");
+        PLOG_W("WAKEUP", "离线状态检测到唤醒 - WiFi未连接, 播报离线提示音");
+        app->last_wakeup_ms = get_time_ms();
+        broadcast_sair_awake(app->pending_wakeup_type);
+        if (app->mcp_initialized && app->mcp.sound_tts_play)
+            app->mcp.sound_tts_play(13);
+        else
+            wake_reply_start(app);
         return;
+    }
+
+    /* WiFi已连接但OTA配置尚未就绪（例如开机超过60秒后才配好网）：当场同步拉取一次OTA配置 */
+    if (!app->ota_config_received)
+    {
+        PLOG_I("WAKEUP", "唤醒时OTA配置尚未获取, 立即执行OTA检查...");
+        config_manager_check_activation(&app->config);
+        api_server_write_status();
+        if (app->config.has_ws_config)
+        {
+            app->ota_config_received = 1;
+            app->needs_activation = app->config.needs_activation;
+            if (state == kStateActivating)
+            {
+                state_machine_transition(&app->sm, kStateIdle);
+            }
+        }
+        else
+        {
+            PLOG_W("WAKEUP", "即时OTA检查仍未就绪, 播报提示音并等待后台重试");
+            app->last_wakeup_ms = get_time_ms();
+            broadcast_sair_awake(app->pending_wakeup_type);
+            if (app->mcp_initialized && app->mcp.sound_tts_play)
+                app->mcp.sound_tts_play(11);
+            else
+                wake_reply_start(app);
+            return;
+        }
     }
 
     /* 清理后冷却期内，忽略唤醒 */
@@ -2643,6 +2687,12 @@ static void process_pending_wakeup(app_context_t *app)
     {
         PLOG_D("WAKEUP", "清理后冷却中, 忽略");
         return;
+    }
+
+    /* 若当前仍在 Activating（例如已加载 .ws_config 缓存但 ota_thread 尚未结束），先合法切入 Idle 再进入 Connecting */
+    if (state_machine_get_state(&app->sm) == kStateActivating)
+    {
+        state_machine_transition(&app->sm, kStateIdle);
     }
 
     /* 开始新会话 */
@@ -2931,6 +2981,15 @@ int main(int argc, char *argv[])
 {
     int ret;
 
+    /* 命令行工具快速通道：供救砖回原厂 / 翻新机出厂复位 / 一键刷机重置独立 nand0p3 唤醒分区 */
+    if (argc >= 2 && strcmp(argv[1], "--reset-wake") == 0)
+    {
+        int rrc = wakeup_reset_to_stock();
+        printf("__WAKE_RESET_OK__ rc=%d\n", rrc);
+        fflush(stdout);
+        return (rrc < 0) ? 1 : 0;
+    }
+
     plog_init(PLOG_PATH);
     plog_set_level(PLOG_LEVEL_INFO);
 
@@ -2974,11 +3033,11 @@ int main(int argc, char *argv[])
 
     check_single_instance();
 
-    if (wait_for_network(300) != 0)
+    /* 开机仅作最多 6 秒快速网络探测；无 Wi-Fi 时绝不阻塞退出，立即离线启动离线语音唤醒与本地服务，
+     * 后续配网由后台 ota_thread 及 Activating 定时重检自动接管 */
+    if (wait_for_network(6) != 0)
     {
-        PLOG_W("BOOT", "网络不可用, 30秒后退出等待重启");
-        sleep(30);
-        return 1;
+        PLOG_W("BOOT", "当前暂未联网, 先进入离线唤醒就绪模式 (后台持续等待Wi-Fi)");
     }
 
     PLOG_I("MAIN", "小智助手启动中, pid=%d", getpid());
@@ -3621,10 +3680,11 @@ int main(int argc, char *argv[])
             do_hot_update(app);
         }
 
-        /* Idle状态下启动唤醒词检测（延迟1.5秒冷却） */
+        /* Idle 或 Activating（离线/待配网/待绑定）状态下均启动离线唤醒词检测（延迟1.5秒冷却） */
         {
             xiaozhi_state_t cur_state = state_machine_get_state(&app->sm);
-            if (cur_state == kStateIdle && app->wakeup.initialized && !app->wakeup.started)
+            if ((cur_state == kStateIdle || cur_state == kStateActivating) &&
+                app->wakeup.initialized && !app->wakeup.started)
             {
                 if (!app->wakeup_cooldown_done)
                 {
@@ -3634,8 +3694,9 @@ int main(int argc, char *argv[])
                         app->wakeup_cooldown_done = 1;
                         if (!app->wakeup.started)
                         {
-                            PLOG_I("STATE", "唤醒冷却完成 (%llums), 启动唤醒检测",
-                                   (unsigned long long)idle_elapsed);
+                            PLOG_I("STATE", "唤醒冷却完成 (%llums, state=%s), 启动唤醒检测",
+                                   (unsigned long long)idle_elapsed,
+                                   state_machine_get_state_name(cur_state));
                             wakeup_start(&app->wakeup);
                             app->wakeup_start_time_ms = get_time_ms();
                         }
@@ -3649,10 +3710,10 @@ int main(int argc, char *argv[])
                 }
             }
             /* 唤醒feed自愈(2026-08-30): 异常会话(如云端瞬时断开)的状态转换
-             * 竞态可能使 paused 标志未被 resume, 导致 Idle 下唤醒引擎收不到
-             * 音频(实测: 会话结束后唤醒失灵). 主循环周期检查强制恢复,
-             * 无论根因是何种竞态, 下一循环 tick 即自愈 */
-            if (cur_state == kStateIdle && app->wakeup.started &&
+             * 竞态可能使 paused 标志未被 resume, 导致 Idle/Activating 下唤醒引擎收不到
+             * 音频(实测: 会话结束后唤醒失灵). 主循环周期检查强制恢复 */
+            if ((cur_state == kStateIdle || cur_state == kStateActivating) &&
+                app->wakeup.started &&
                 !wakeup_is_feed_active(&app->wakeup))
             {
                 wakeup_resume_feed(&app->wakeup);

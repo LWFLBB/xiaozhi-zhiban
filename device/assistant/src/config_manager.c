@@ -320,12 +320,19 @@ int config_manager_check_activation(config_manager_t *cfg)
     }
     else if (activation_code[0])
     {
-        /* 设备未激活，需要用户输入激活码 */
+        /* 设备未激活，需要用户输入激活码；仍需设置 ws_url 并标记 has_ws_config=1，
+         * 这样状态机才能进入就绪态并在用户语音唤醒时连接默认 WebSocket 播报 6 位激活码！ */
         cfg->needs_activation = 1;
         strncpy(cfg->activation_code, activation_code, sizeof(cfg->activation_code) - 1);
         PLOG_W("CFG", "OTA: 设备未激活, 激活码=%s", activation_code);
 
-        if (cfg->has_ws_config)
+        if (!cfg->has_ws_config)
+        {
+            strncpy(cfg->ws_url, ws_url[0] ? ws_url : DEFAULT_WS_URL, sizeof(cfg->ws_url) - 1);
+            cfg->ws_token[0] = '\0';
+            cfg->has_ws_config = 1;
+        }
+        else
         {
             save_ws_config_cache(cfg->ws_url, cfg->ws_token, activation_code);
             PLOG_I("CFG", "使用缓存的ws配置");

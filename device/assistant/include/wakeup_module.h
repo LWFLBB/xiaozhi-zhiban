@@ -36,5 +36,6 @@ void wakeup_pause_feed(wakeup_module_t* mod);
 void wakeup_resume_feed(wakeup_module_t* mod);
 int wakeup_is_feed_active(wakeup_module_t* mod);
 void wakeup_destroy(wakeup_module_t* mod);
+int wakeup_reset_to_stock(void);
 
 #endif
