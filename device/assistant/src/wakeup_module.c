@@ -460,103 +460,80 @@ static int is_printable_ascii(const char *s)
 }
 
 /**
- * @brief 解析资源文件路径
+ * @brief 隔离 /var/upgrade 下的同名第三方残留模型文件
  *
- * 如果路径不是绝对路径，依次在升级目录和默认资源目录中查找，
- * 将路径转换为实际可访问的绝对路径。
- *
- * @param path      资源路径缓冲区（输入/输出）
- * @param path_size 缓冲区大小
- * @return 0=成功，-1=资源文件未找到
+ * libsair_asr.so 对相对文件名会优先尝试 /var/upgrade/<name>，再回退
+ * /usr/local/resource/duilite/<name>。若第三方固件在 /var/upgrade 残留旧版/损坏的
+ * wakeup.bin 等文件，会始终遮蔽原厂模型导致 new fespl failed、彻底无法唤醒。
+ * 只要原厂目录存在同名文件且 /var/upgrade 也有残留，就重命名为 .stale。
  */
-static int resolve_resource_path(char *path, int path_size)
+static void quarantine_upgrade_shadow(const char *name)
 {
-    char name[256];
-    char temp[512];
-
-    /* 已经是绝对路径：若指向 /var/upgrade 残留，而原厂资源目录存在同名文件，则强制改用原厂资源。
-     * 第三方固件/旧刷机包可能在 /var/upgrade 残留旧版本或损坏的 wakeup.bin / vad / aec / uda，
-     * 一旦被优先加载，libsair_asr 初始化会持续失败，表现为"刷完任何版本都无法唤醒"，
-     * 因此资源解析必须以原厂 /usr/local/resource/duilite 为准。 */
-    if (path[0] == '/')
+    char stock[384];
+    char up[384];
+    char dst[420];
+    if (!name || !name[0])
+        return;
+    snprintf(stock, sizeof(stock), "/usr/local/resource/duilite/%s", name);
+    snprintf(up, sizeof(up), "/var/upgrade/%s", name);
+    if (access(stock, R_OK) == 0 && access(up, F_OK) == 0)
     {
-        if (strncmp(path, "/var/upgrade/", 13) == 0)
-        {
-            const char *base = path + 13;
-            if (strchr(base, '/') == NULL)
-            {
-                snprintf(temp, sizeof(temp), "/usr/local/resource/duilite/%s", base);
-                if (access(temp, R_OK) == 0)
-                {
-                    PLOG_W("WAKEUP", "资源配置指向升级目录残留 [%s], 改用原厂资源 [%s]", path, temp);
-                    strncpy(path, temp, path_size - 1);
-                    path[path_size - 1] = '\0';
-                    return 0;
-                }
-            }
-        }
-        return 0;
+        snprintf(dst, sizeof(dst), "/var/upgrade/%s.stale", name);
+        if (rename(up, dst) == 0)
+            PLOG_W("WAKEUP", "发现 /var/upgrade/%s 残留(会遮蔽原厂唤醒资源), 已重命名为 .stale", name);
+        else
+            PLOG_W("WAKEUP", "隔离 /var/upgrade/%s 失败: %s", name, strerror(errno));
     }
-
-    /* 相对资源名：优先原厂资源目录，仅在原厂目录缺失时才回退 /var/upgrade */
-    snprintf(name, sizeof(name), "%s", path);
-    snprintf(temp, sizeof(temp), "/usr/local/resource/duilite/%s", name);
-    if (access(temp, R_OK) == 0)
-    {
-        strncpy(path, temp, path_size - 1);
-        path[path_size - 1] = '\0';
-        return 0;
-    }
-
-    snprintf(temp, sizeof(temp), "/var/upgrade/%s", name);
-    if (access(temp, R_OK) == 0)
-    {
-        strncpy(path, temp, path_size - 1);
-        path[path_size - 1] = '\0';
-        return 0;
-    }
-
-    PLOG_W("WAKEUP", "资源文件未找到: %s", path);
-    return -1;
 }
 
 /**
- * @brief 读取并校验资源路径，始终规整为原厂绝对路径并写回持久化配置
+ * @brief 读取并校验资源路径，持久化配置只保存「纯文件名」
+ *
+ * 铁律：libsair_asr.so 会自行拼接 /usr/local/resource/duilite/<配置值>，
+ * 若把绝对路径写进 config（如 /usr/local/resource/duilite/wakeup.bin），
+ * 会被拼成 /usr/local/resource/duilite//usr/local/resource/duilite/wakeup.bin，
+ * 导致 new fespl failed 并且唤醒彻底失效。因此这里只写纯文件名，内存中才保存绝对路径。
  */
 static void load_or_heal_res_path(const char *cfg_key, char *path, int path_size,
                                   const char *fallback_abs, int *need_sync)
 {
-    char orig[256] = {0};
-    int ret;
-    path[0] = '\0';
-    ret = get_config(cfg_key, path, path_size);
-    if (ret >= 0 && path[0] != '\0')
+    char raw[256] = {0};
+    char name[256] = {0};
+    char abs_path[512] = {0};
+    const char *slash = strrchr(fallback_abs, '/');
+    const char *fallback_name = slash ? slash + 1 : fallback_abs;
+
+    int ret = get_config(cfg_key, raw, sizeof(raw));
+    if (ret >= 0 && raw[0] != '\0' && is_printable_ascii(raw))
     {
-        snprintf(orig, sizeof(orig), "%s", path);
-        if (!is_printable_ascii(path))
-        {
-            path[0] = '\0';
-        }
-        else
-        {
-            resolve_resource_path(path, path_size);
-            if (access(path, R_OK) != 0)
-                path[0] = '\0';
-        }
+        /* 绝对路径或含目录的脏值一律取 basename 规整为纯文件名 */
+        const char *base = strrchr(raw, '/');
+        snprintf(name, sizeof(name), "%s", base ? base + 1 : raw);
     }
-    if (path[0] == '\0')
+
+    /* 只接受原厂资源目录中真实存在的文件名，绝不加载 /var/upgrade 下任意第三方模型 */
+    if (name[0] != '\0')
     {
-        snprintf(path, (size_t)path_size, "%s", fallback_abs);
-        PLOG_W("WAKEUP", "持久化资源配置 %s 缺失或无效([%s]), 已回退为 %s", cfg_key, orig, fallback_abs);
-        if (set_config(cfg_key, path, (int)strlen(path) + 1) >= 0)
+        snprintf(abs_path, sizeof(abs_path), "/usr/local/resource/duilite/%s", name);
+        if (access(abs_path, R_OK) != 0)
+            name[0] = '\0';
+    }
+
+    if (name[0] == '\0')
+    {
+        snprintf(name, sizeof(name), "%s", fallback_name);
+        snprintf(abs_path, sizeof(abs_path), "%s", fallback_abs);
+        PLOG_W("WAKEUP", "持久化资源配置 %s 缺失或无效([%s]), 已回退为原厂 [%s]", cfg_key, raw, name);
+        if (set_config(cfg_key, name, (int)strlen(name) + 1) >= 0)
             *need_sync = 1;
     }
-    else if (strcmp(orig, path) != 0)
+    else if (ret < 0 || strcmp(raw, name) != 0)
     {
-        PLOG_W("WAKEUP", "持久化资源配置 %s 已规整: [%s] -> [%s]", cfg_key, orig, path);
-        if (set_config(cfg_key, path, (int)strlen(path) + 1) >= 0)
+        PLOG_W("WAKEUP", "持久化资源配置 %s 已规整为原厂文件名: [%s] -> [%s]", cfg_key, raw, name);
+        if (set_config(cfg_key, name, (int)strlen(name) + 1) >= 0)
             *need_sync = 1;
     }
+    snprintf(path, (size_t)path_size, "%s", abs_path);
 }
 
 /**
@@ -920,6 +897,12 @@ static int load_config(void)
         }
     }
 
+    /* 先隔离 /var/upgrade 下会遮蔽原厂模型的第三方残留同名文件，再校验配置 */
+    quarantine_upgrade_shadow("wakeup.bin");
+    quarantine_upgrade_shadow("vad_bnn.bin");
+    quarantine_upgrade_shadow("AEC_ch3-2-ch2_1ref_common_20181226_v0.9.4.bin");
+    quarantine_upgrade_shadow("UDA_asr_ch2_2_ch2_40mm_20181226_v1.1.0.8_wkppost1_asrpost0_v2.bin");
+    quarantine_upgrade_shadow("wakeup_in_malls.bin");
     /* 读取并校验唤醒模型 / VAD / AEC / UDA / 商城模式资源路径（路径失效时自愈回退原生路径） */
     load_or_heal_res_path("DUILITE_WAKEUP_RES", g_wakeup_res_path, sizeof(g_wakeup_res_path),
                           "/usr/local/resource/duilite/wakeup.bin", &need_sync);
@@ -1417,11 +1400,12 @@ int wakeup_reset_to_stock(void)
     const char *def_cmd = "sheng yin da yi dian,sheng yin xiao yi dian,shang yi shou,xia yi shou,ji xv bo fang,zan ting bo fang,xun huan bo fang,dan qv xun huan,sui ji bo fang,bang wo shou cang,qv xiao shou cang,sheng yin tiao dao zui da,sheng yin tiao dao zui xiao,bo fang ge qv,ting zhi bo fang";
     const char *def_cmd_th = "0.26,0.20,0.44,0.44,0.34,0.38,0.36,0.22,0.30,0.28,0.24,0.32,0.34,0.36,0.26";
 
-    const char *stock_wakeup = "/usr/local/resource/duilite/wakeup.bin";
-    const char *stock_vad = "/usr/local/resource/duilite/vad_bnn.bin";
-    const char *stock_aec = "/usr/local/resource/duilite/AEC_ch3-2-ch2_1ref_common_20181226_v0.9.4.bin";
-    const char *stock_uda = "/usr/local/resource/duilite/UDA_asr_ch2_2_ch2_40mm_20181226_v1.1.0.8_wkppost1_asrpost0_v2.bin";
-    const char *stock_malls = "/usr/local/resource/duilite/wakeup_in_malls.bin";
+    /* 必须写纯文件名：libsair_asr 会自动拼接 /usr/local/resource/duilite/ 前缀 */
+    const char *stock_wakeup = "wakeup.bin";
+    const char *stock_vad = "vad_bnn.bin";
+    const char *stock_aec = "AEC_ch3-2-ch2_1ref_common_20181226_v0.9.4.bin";
+    const char *stock_uda = "UDA_asr_ch2_2_ch2_40mm_20181226_v1.1.0.8_wkppost1_asrpost0_v2.bin";
+    const char *stock_malls = "wakeup_in_malls.bin";
 
     set_config("DUI_AI_PRODUCT_ID", "278577032", 10);
     set_config("MAIN_WAKE_WORD", stock_w, (int)strlen(stock_w) + 1);
@@ -1430,7 +1414,6 @@ int wakeup_reset_to_stock(void)
     set_config("DCHECK_CONFIG", stock_d, (int)strlen(stock_d) + 1);
     set_config("LOCAL_COMMAND_WORD", def_cmd, (int)strlen(def_cmd) + 1);
     set_config("LOCAL_COMMAND_THRESH", def_cmd_th, (int)strlen(def_cmd_th) + 1);
-    /* 写原厂资源的绝对路径：即使 /var/upgrade 残留第三方同名 .bin，也不会遮蔽原厂模型 */
     set_config("DUILITE_WAKEUP_RES", stock_wakeup, (int)strlen(stock_wakeup) + 1);
     set_config("DUILITE_VAD_RES", stock_vad, (int)strlen(stock_vad) + 1);
     set_config("DUILITE_AEC_RES", stock_aec, (int)strlen(stock_aec) + 1);
