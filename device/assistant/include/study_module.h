@@ -20,18 +20,6 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
                      char *out, size_t out_sz);
 
 /**
- * @brief 处理每日刷牙待办与可视化倒计时 MCP 工具 (self.habit.brush)
- * @param action   "start" | "done" | "stop"
- * @param slot     "am" | "pm" | "" (空则按当前时间自动判断)
- * @param seconds  倒计时秒数 (<=0 默认120秒)
- * @param out      返回给大模型的文本结果
- * @param out_sz   缓冲区大小
- * @return 0成功, -1失败
- */
-int study_brush_exec(const char *action, const char *slot, int seconds,
-                     char *out, size_t out_sz);
-
-/**
  * @brief 处理 20 以内数学启蒙 & 凑十法十格阵可视化 MCP 工具 (self.study.math)
  * @param action  "show" | "hint" | "correct" | "close"
  * @param a       第一个数 (0~20)

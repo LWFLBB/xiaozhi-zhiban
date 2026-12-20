@@ -1,6 +1,6 @@
 /**
  * @file study_module.c
- * @brief 小学必学汉字学习 + 本地精准账本 + 每日刷牙待办模块
+ * @brief 小学必学汉字学习 + 本地精准账本模块
  *
  * 本地账本: /var/upgrade/study_ledger.conf (断电持久化)
  * 屏幕联动: /tmp/study_card.json (由 zhiban_clock / launcher 实时渲染)
@@ -194,8 +194,6 @@ typedef struct {
     int stars;
     int streak;
     char last_date[16];     /* YYYY-MM-DD */
-    int brush_am;
-    int brush_pm;
     int hanzi_today;
     char mastered[2048];    /* 逗号分隔已掌握汉字 */
     char review[512];       /* 逗号分隔待复习汉字 */
@@ -338,8 +336,6 @@ static void ledger_load(StudyLedger *l)
             if (strncmp(line, "stars=", 6) == 0) l->stars = atoi(line + 6);
             else if (strncmp(line, "streak=", 7) == 0) l->streak = atoi(line + 7);
             else if (strncmp(line, "last_date=", 10) == 0) snprintf(l->last_date, sizeof(l->last_date), "%s", line + 10);
-            else if (strncmp(line, "brush_am=", 9) == 0) l->brush_am = atoi(line + 9);
-            else if (strncmp(line, "brush_pm=", 9) == 0) l->brush_pm = atoi(line + 9);
             else if (strncmp(line, "hanzi_today=", 12) == 0) l->hanzi_today = atoi(line + 12);
             else if (strncmp(line, "mastered=", 9) == 0) snprintf(l->mastered, sizeof(l->mastered), "%s", line + 9);
             else if (strncmp(line, "review=", 7) == 0) snprintf(l->review, sizeof(l->review), "%s", line + 7);
@@ -351,8 +347,6 @@ static void ledger_load(StudyLedger *l)
     char today[16];
     get_today_str(today, sizeof(today));
     if (l->last_date[0] && strcmp(l->last_date, today) != 0) {
-        l->brush_am = 0;
-        l->brush_pm = 0;
         l->hanzi_today = 0;
     }
 }
@@ -382,8 +376,6 @@ static void ledger_save(const StudyLedger *l)
     fprintf(f, "stars=%d\n", l->stars);
     fprintf(f, "streak=%d\n", l->streak);
     fprintf(f, "last_date=%s\n", l->last_date);
-    fprintf(f, "brush_am=%d\n", l->brush_am);
-    fprintf(f, "brush_pm=%d\n", l->brush_pm);
     fprintf(f, "hanzi_today=%d\n", l->hanzi_today);
     fprintf(f, "mastered=%s\n", l->mastered);
     fprintf(f, "review=%s\n", l->review);
@@ -663,10 +655,8 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
     if (strcmp(action, "status") == 0) {
         snprintf(out, out_sz,
                  "学习账本：已掌握%d/%d个小学必学汉字，累计%d颗金星，连续打卡%d天。"
-                 "今日待办：早上刷牙(%s)、晚上刷牙(%s)、今日识字(%d个)。待复习：%s。",
+                 "今日识字：%d个。待复习：%s。",
                  mastered_cnt, HANZI_BANK_COUNT, l.stars, l.streak,
-                 l.brush_am ? "已完成" : "未完成",
-                 l.brush_pm ? "已完成" : "未完成",
                  l.hanzi_today,
                  l.review[0] ? l.review : "无");
         return 0;
@@ -679,73 +669,6 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
     }
 
     snprintf(out, out_sz, "unknown study action: %s", action);
-    return -1;
-}
-
-int study_brush_exec(const char *action, const char *slot, int seconds,
-                     char *out, size_t out_sz)
-{
-    StudyLedger l;
-    StudyProfile prof;
-    ledger_load(&l);
-    profile_load(&prof);
-    long ts = (long)time(NULL);
-
-    /* 自动判断早晚刷牙时段（14点前算早刷牙，14点后算晚刷牙） */
-    char use_slot[8] = "am";
-    if (slot && (strcmp(slot, "am") == 0 || strcmp(slot, "pm") == 0)) {
-        snprintf(use_slot, sizeof(use_slot), "%s", slot);
-    } else {
-        struct tm tmv;
-        get_bj_now(&tmv);
-        snprintf(use_slot, sizeof(use_slot), "%s", tmv.tm_hour < 14 ? "am" : "pm");
-    }
-    const char *label = (strcmp(use_slot, "am") == 0) ? "早上刷牙" : "晚上刷牙";
-
-    if (!action || !action[0] || strcmp(action, "start") == 0) {
-        int dur = (seconds > 10 && seconds <= 600) ? seconds : 120;
-        char jbuf[512];
-        snprintf(jbuf, sizeof(jbuf),
-                 "{\"mode\":\"brush\",\"ts\":%ld,\"slot\":\"%s\",\"duration\":%d,\"label\":\"%s\",\"stars\":%d}\n",
-                 ts, use_slot, dur, label, l.stars);
-        write_card_json(jbuf);
-
-        snprintf(out, out_sz,
-                 "已在屏幕开启「%s」%d秒可视化刷牙倒计时！请开心地鼓励%s拿起牙刷，跟着屏幕一起认真刷牙。",
-                 label, dur, prof.child_name);
-        PLOG_I("STUDY", "brush start -> slot=%s dur=%d", use_slot, dur);
-        return 0;
-    }
-
-    if (strcmp(action, "done") == 0) {
-        bool already = (strcmp(use_slot, "am") == 0) ? (l.brush_am != 0) : (l.brush_pm != 0);
-        if (strcmp(use_slot, "am") == 0) l.brush_am = 1;
-        else l.brush_pm = 1;
-        if (!already) l.stars++;
-        ledger_touch_checkin(&l);
-        ledger_save(&l);
-
-        char jbuf[512];
-        snprintf(jbuf, sizeof(jbuf),
-                 "{\"mode\":\"reward\",\"ts\":%ld,\"title\":\"刷牙完成！\","
-                 "\"sub\":\"%s打卡成功  +1 颗金星\",\"stars\":%d,\"streak\":%d}\n",
-                 ts, label, l.stars, l.streak);
-        write_card_json(jbuf);
-
-        snprintf(out, out_sz,
-                 "已记录今日%s完成！累计%d颗金星，连续打卡%d天。请夸夸%s牙齿刷得白白亮亮！",
-                 label, l.stars, l.streak, prof.child_name);
-        PLOG_I("STUDY", "brush done -> slot=%s stars=%d", use_slot, l.stars);
-        return 0;
-    }
-
-    if (strcmp(action, "stop") == 0) {
-        write_card_json("{\"mode\":\"none\",\"ts\":0}\n");
-        snprintf(out, out_sz, "已停止刷牙倒计时。");
-        return 0;
-    }
-
-    snprintf(out, out_sz, "unknown brush action: %s", action);
     return -1;
 }
 
@@ -1652,13 +1575,23 @@ int study_english_exec(const char *action, const char *word, const char *level,
         return 0;
     }
 
-    /* 先统计数量（用于 next 轮转与 idx/total 显示） */
+    /* 先尝试按用户指定的单词精确查找 */
+    int word_not_found = 0;
     if (word && word[0]) {
         got = en_scan_file(EN_CUSTOM_PATH, EN_CUSTOM_CAP, 1, "all", word, -1, &picked, &total);
         if (!got) got = en_scan_file(EN_BUILTIN_PATH, EN_BUILTIN_CAP, 0, "all", word, -1, &picked, &total);
+        if (!got) word_not_found = 1;
     }
 
     int idx_show = 0;
+    if (got) {
+        /* 精确命中时上面的扫描只找单词、不计数，这里单独统计该单词所属分级的总量，
+         * 避免卡片一直显示"第0/0个"这种误导性的进度信息 */
+        total = 0;
+        EnWordBuf tmp_cnt;
+        en_scan_file(EN_CUSTOM_PATH, EN_CUSTOM_CAP, 1, picked.level, NULL, -1, &tmp_cnt, &total);
+        en_scan_file(EN_BUILTIN_PATH, EN_BUILTIN_CAP, 0, picked.level, NULL, -1, &tmp_cnt, &total);
+    }
     if (!got) {
         en_scan_file(EN_CUSTOM_PATH, EN_CUSTOM_CAP, 1, active_lv, NULL, -1, &picked, &total);
         en_scan_file(EN_BUILTIN_PATH, EN_BUILTIN_CAP, 0, active_lv, NULL, -1, &picked, &total);
@@ -1710,14 +1643,21 @@ int study_english_exec(const char *action, const char *word, const char *level,
              idx_show, total, l.stars, l.streak);
     write_card_json(jbuf);
 
+    char nf_prefix[80] = "";
+    if (word_not_found) {
+        char enw[48];
+        json_escape(word, enw, sizeof(enw));
+        snprintf(nf_prefix, sizeof(nf_prefix), "单词库里暂时没有「%s」，", enw);
+    }
+
     if (is_quiz) {
         snprintf(out, out_sz,
-                 "已在屏幕开启英语考一考：%s（%s，%s）。中文和例句关键词已隐藏，请读出单词并问%s这是什么意思！",
-                 picked.word, picked.ipa, picked.level, prof.child_name);
+                 "%s已在屏幕开启英语考一考：%s（%s，%s）。中文和例句关键词已隐藏，请读出单词并问%s这是什么意思！",
+                 nf_prefix, picked.word, picked.ipa, picked.level, prof.child_name);
     } else {
         snprintf(out, out_sz,
-                 "已在屏幕展示英语单词：%s（拼读 %s，音标 %s，中文：%s，例句：%s %s，分级 %s）。请用自然拼读慢速领读一遍，再请%s跟读！",
-                 picked.word, picked.split, picked.ipa, picked.cn, picked.en_ex, picked.cn_ex,
+                 "%s已在屏幕展示英语单词：%s（拼读 %s，音标 %s，中文：%s，例句：%s %s，分级 %s）。请用自然拼读慢速领读一遍，再请%s跟读！",
+                 nf_prefix, picked.word, picked.split, picked.ipa, picked.cn, picked.en_ex, picked.cn_ex,
                  picked.level, prof.child_name);
     }
     PLOG_I("STUDY", "english %s -> %s (%s, quiz=%d)", action ? action : "show", picked.word, picked.level, is_quiz);

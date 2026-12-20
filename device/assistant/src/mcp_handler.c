@@ -698,17 +698,6 @@ static int exec_tool(mcp_handler_t *mcp, const char *name, const char *args_json
         return study_hanzi_exec(action, ch, pinyin, words, hint, quiz, result, result_size);
     }
 
-    /* 每日刷牙待办 + 可视化倒计时 (self.habit.brush) */
-    if (strcmp(name, "self.habit.brush") == 0)
-    {
-        char action[32] = {0};
-        char slot[16] = {0};
-        find_string(args_json, args_len, "action", action, sizeof(action));
-        find_string(args_json, args_len, "slot", slot, sizeof(slot));
-        int seconds = (int)find_int(args_json, args_len, "seconds", 120);
-        return study_brush_exec(action, slot, seconds, result, result_size);
-    }
-
     /* 20 以内数学启蒙 & 凑十法十格阵可视化 (self.study.math) */
     if (strcmp(name, "self.study.math") == 0)
     {
@@ -1124,7 +1113,6 @@ void mcp_handler_process_message(mcp_handler_t *mcp, const char *json, size_t le
                                  "{\"name\":\"self.study.math\",\"description\":\"Arithmetic (+, -, *, /) learning card respecting parent-configured number range. ALWAYS use action=next for a new problem! 玩数学游戏/出数学题/加减乘除/凑十法/下一题/答对了\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"next (pick fresh problem in parent range, RECOMMENDED), show (specific numbers), hint (show visual hint), correct (celebrate +1 star and ask for next), close (return to clock)\"},\"a\":{\"type\":\"integer\",\"description\":\"Optional first number 0-999\"},\"b\":{\"type\":\"integer\",\"description\":\"Optional second number 0-999\"},\"op\":{\"type\":\"string\",\"description\":\"Optional +, -, *, /\"},\"hint\":{\"type\":\"integer\",\"description\":\"1=show hint, 0=normal\"}},\"required\":[\"action\"]}},"
                                  "{\"name\":\"self.study.poem\",\"description\":\"Visual classical Chinese poem card for kids to read along or play fill-in-the-blank recitation (背古诗/学古诗/古诗接龙/下一首诗/背会了).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"next (pick next poem), show (display poem with line highlight), quiz (hide upcoming lines for recitation), master (celebrate +1 star), close (return to clock)\"},\"title\":{\"type\":\"string\",\"description\":\"Poem title e.g. 静夜思, 咏鹅, 春晓\"},\"author\":{\"type\":\"string\",\"description\":\"Optional author\"},\"lines\":{\"type\":\"string\",\"description\":\"Optional 4 lines separated by |\"},\"highlight\":{\"type\":\"integer\",\"description\":\"Line 1-4 to highlight\"},\"reveal\":{\"type\":\"integer\",\"description\":\"In quiz mode, how many lines 0-4 are revealed\"}},\"required\":[\"action\"]}},"
                                  "{\"name\":\"self.study.english\",\"description\":\"Graded primary school English word card with phonics split, IPA and example sentence (学英语/背单词/英语单词/考英语/下一个单词/记住了/切换英语级别).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"next (next word in active level), show (specific word), quiz (hide Chinese & blank word), master (celebrate +1 star), level (set active level all/L1/L2/L3/custom), status (word bank count), close (return to clock)\"},\"word\":{\"type\":\"string\",\"description\":\"Optional English word e.g. apple\"},\"level\":{\"type\":\"string\",\"description\":\"Optional level all, L1 (grade 1-2), L2 (grade 3-4), L3 (grade 5-6), custom\"},\"quiz\":{\"type\":\"integer\",\"description\":\"1=quiz mode, 0=study mode\"}},\"required\":[\"action\"]}},"
-                                 "{\"name\":\"self.habit.brush\",\"description\":\"Daily tooth-brushing todo & visual 2-minute countdown timer on screen. 刷牙/开始刷牙/刷牙倒计时/刷完牙了/打卡刷牙\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"start (visual timer), done (mark today's AM/PM brushing complete +1 star), stop (cancel timer)\"},\"slot\":{\"type\":\"string\",\"description\":\"Optional am or pm\"},\"seconds\":{\"type\":\"integer\",\"description\":\"Timer seconds, default 120\"}},\"required\":[\"action\"]}},"
                                  "{\"name\":\"self.alarm.set\",\"description\":\"Set a local alarm or countdown timer on device. 定闹钟/设闹钟/几分钟后提醒\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hour\":{\"type\":\"integer\",\"description\":\"Hour 0-23\"},\"minute\":{\"type\":\"integer\",\"description\":\"Minute 0-59\"},\"delay_minutes\":{\"type\":\"integer\",\"description\":\"Optional countdown minutes from now\"},\"repeat\":{\"type\":\"string\",\"description\":\"once, daily, or workday\"},\"label\":{\"type\":\"string\",\"description\":\"Short label, e.g. 起床, 刷牙\"}}}},"
                                  "{\"name\":\"self.alarm.manage\",\"description\":\"List, cancel, or clear local alarms. 查闹钟/取消闹钟/删除所有闹钟\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"list, cancel, or clear\"},\"hour\":{\"type\":\"integer\"},\"minute\":{\"type\":\"integer\"}},\"required\":[\"action\"]}},"
                                  "{\"name\":\"self.audio_speaker.volume_up\",\"description\":\"Increase volume. 大点声/调大音量\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
