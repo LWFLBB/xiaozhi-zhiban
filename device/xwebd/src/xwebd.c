@@ -1586,10 +1586,26 @@ static int handle_get_assistant_env(int fd, const char *body, const char *query)
     return send_response(fd, 200, "application/json", buf, pos);
 }
 
+/**
+ * @brief 标记本次关机/重启为正常操作（非崩溃）
+ *
+ * boot_watchdog.sh 看到 /var/upgrade/.graceful_reboot 后会清零短命启动计数，
+ * 避免用户连续保存自定义唤醒词重启、工作台重启、OTA/复位等正常操作被误判为
+ * 崩溃循环而触发紧急回退（删除 sair/xwebd/launcher 并还原唤醒配置）。
+ */
+static void mark_graceful_reboot(void)
+{
+    int gfd = open("/var/upgrade/.graceful_reboot", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (gfd >= 0)
+        close(gfd);
+    sync();
+}
+
 static int handle_post_poweroff(int fd, const char *body, const char *query) {
     send_json(fd, 200, "{\"ok\":true}");
     fsync(fd);
     usleep(100000);
+    mark_graceful_reboot();
     sync();
     reboot(RB_POWER_OFF);
     return 0;
@@ -1600,6 +1616,7 @@ static int handle_post_reboot(int fd, const char *body, const char *query) {
     fsync(fd);
     usleep(100000);
     sync();
+    mark_graceful_reboot();
     reboot(RB_AUTOBOOT);
     return 0;
 }
@@ -1855,6 +1872,7 @@ static int handle_post_assistant_deploy(int fd, const char *body, const char *qu
     fsync(fd);
     usleep(100000);
     sync();
+    mark_graceful_reboot();
     reboot(RB_AUTOBOOT);
     return 0;
 }
@@ -2003,6 +2021,7 @@ static int handle_post_assistant_upgrade(int fd, const char *body, const char *q
 
     XLOG_I(TAG, "助手冷更新: 已替换二进制, 重启设备");
     sync();
+    mark_graceful_reboot();
     reboot(RB_AUTOBOOT);
     return send_json(fd, 200, "{\"ok\":true,\"method\":\"cold_update\"}");
 }
@@ -2174,6 +2193,7 @@ static int handle_post_self_update(int fd, const char *body, const char *query) 
     fsync(fd);
     usleep(100000);
     sync();
+    mark_graceful_reboot();
     reboot(RB_AUTOBOOT);
     return 0;
 }

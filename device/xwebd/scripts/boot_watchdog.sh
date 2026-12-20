@@ -20,12 +20,16 @@
 CRASH_COUNT_FILE="/var/upgrade/.boot_crash_count"
 ALIVE_MARKER="/var/upgrade/.boot_alive_marker"
 BOOT_HAPPENED="/var/upgrade/.boot_happened"
+GRACEFUL_MARKER="/var/upgrade/.graceful_reboot"
 RECOVERY_LOG="/var/upgrade/.boot_recovery_log"
 SAIR_WRAPPER="/var/upgrade/sair"
 SAIR_BACKUP="/var/upgrade/sair_backup"
 XWEBD_BIN="/var/upgrade/xwebd"
 MARKER="/var/upgrade/.watchdog_triggered"
-MAX_CRASHES=3
+# 仅统计"连续多次启动后很快异常重启"的崩溃循环。
+# 正常操作（工作台保存重启、无线刷机、出厂复位等）会在重启前写入 .graceful_reboot，
+# 直接清零计数，避免用户连续快速重启 3 次就被误判为崩溃循环而误删整套固件。
+MAX_CRASHES=5
 ALIVE_SECONDS=120
 
 log_msg() {
@@ -38,7 +42,14 @@ log_msg() {
 #   B. ALIVE_MARKER不存在 + BOOT_HAPPENED存在 → 上次启动短命 → 计数器+1
 #   C. ALIVE_MARKER不存在 + BOOT_HAPPENED不存在 → 首次启动 → 计数器不变
 
-if [ -f "$ALIVE_MARKER" ]; then
+#   D. GRACEFUL_MARKER存在(软件重启/关机前写入) → 正常重启，计数器清零
+
+if [ -f "$GRACEFUL_MARKER" ]; then
+    rm -f "$GRACEFUL_MARKER"
+    count=0
+    echo "$count" > "$CRASH_COUNT_FILE"
+    log_msg "Graceful reboot marker found, crash counter reset to 0"
+elif [ -f "$ALIVE_MARKER" ]; then
     rm -f "$ALIVE_MARKER"
     count=0
     echo "$count" > "$CRASH_COUNT_FILE"
