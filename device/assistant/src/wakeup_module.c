@@ -329,6 +329,47 @@ static int is_valid_thresh_str_list(const char *s, size_t max_len)
 }
 
 /**
+ * @brief 纯整数解析单个阈值字符串（千分位，如 "0.14" -> 140），完全不依赖 libc 浮点 ABI
+ */
+static int parse_thresh_milli(const char *s)
+{
+    if (!s || !s[0])
+        return -1;
+    while (*s == ' ' || *s == '\t')
+        s++;
+    if (*s < '0' || *s > '9')
+        return -1;
+    int whole = 0;
+    while (*s >= '0' && *s <= '9')
+    {
+        whole = whole * 10 + (*s - '0');
+        if (whole > 10)
+            return 10000;
+        s++;
+    }
+    int frac = 0;
+    int scale = 100;
+    if (*s == '.')
+    {
+        s++;
+        while (*s >= '0' && *s <= '9')
+        {
+            if (scale >= 1)
+            {
+                frac += (*s - '0') * scale;
+                scale /= 10;
+            }
+            s++;
+        }
+    }
+    while (*s == ' ' || *s == '\t')
+        s++;
+    if (*s != '\0')
+        return -1;
+    return whole * 1000 + frac;
+}
+
+/**
  * @brief 检查唤醒阈值字符串是否为合法纯 ASCII 格式
  */
 static int is_valid_thresh_str(const char *s)
@@ -668,21 +709,21 @@ static int load_config(void)
                     const char *mth = recommended_wake_thresh(g_main_wake_word);
                     if (wth_ok)
                     {
-                        double tv = strtod(w_thresh, NULL);
-                        if (!is_stock && tv > 0.35)
+                        int tv_milli = parse_thresh_milli(w_thresh);
+                        if (!is_stock && tv_milli > 350)
                         {
                             PLOG_W("WAKEUP", "自定义唤醒词阈值 %s 过高(>0.35 会导致无法唤醒或需极大声), 自动限幅为 0.22", w_thresh);
                             snprintf(clamped_th, sizeof(clamped_th), "0.22");
                             mth = clamped_th;
                         }
-                        else if (tv < 0.06)
+                        else if (tv_milli >= 0 && tv_milli < 60)
                         {
                             snprintf(clamped_th, sizeof(clamped_th), "0.08");
                             mth = clamped_th;
                         }
                         else
                         {
-                            if (!is_stock && tv > 0.22)
+                            if (!is_stock && tv_milli > 220)
                                 PLOG_W("WAKEUP", "自定义唤醒词阈值 %s 偏高(>0.22), 若需大声才醒建议调低至 %s",
                                        w_thresh, recommended_wake_thresh(g_main_wake_word));
                             mth = w_thresh;
