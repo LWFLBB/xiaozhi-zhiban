@@ -413,7 +413,7 @@ static void hanzi_pool_stats(const StudyLedger *l, int *out_mastered, int *out_t
     int custom_cnt = 0;
     FILE *f = fopen("/mnt/udisk/custom_hanzi.txt", "r");
     if (f) {
-        char line[1024];
+        char line[2048];
         while (fgets(line, sizeof(line), f) && custom_cnt < 200) {
             if ((unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB && (unsigned char)line[2] == 0xBF)
                 memmove(line, line + 3, strlen(line + 3) + 1);
@@ -483,7 +483,7 @@ static bool load_custom_hanzi(const char *target_ch, const char *mastered_csv, C
 {
     FILE *f = fopen("/mnt/udisk/custom_hanzi.txt", "r");
     if (!f) return false;
-    char line[1024];
+    char line[2048];
     while (fgets(line, sizeof(line), f)) {
         if ((unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB && (unsigned char)line[2] == 0xBF)
             memmove(line, line + 3, strlen(line + 3) + 1);
@@ -1348,10 +1348,10 @@ static bool parse_ext_bank_line(char *line, const char *grade_filter, CustomPoem
     if (grade_filter && grade_filter[0] && strcmp(grade_filter, "all") != 0) {
         if (strcmp(parts[0], grade_filter) != 0) return false;
     }
-    snprintf(out->title, sizeof(out->title), "%s", parts[1]);
-    snprintf(out->author, sizeof(out->author), "%s", parts[2][0] ? parts[2] : "经典古诗文");
-    snprintf(out->lines, sizeof(out->lines), "%s", parts[3]);
-    snprintf(out->meaning, sizeof(out->meaning), "%s", (np >= 5 && parts[4][0]) ? parts[4] : "跟着小伙伴一句一句大声诵读吧！");
+    en_safe_copy(out->title, sizeof(out->title), parts[1]);
+    en_safe_copy(out->author, sizeof(out->author), parts[2][0] ? parts[2] : "经典古诗文");
+    en_safe_copy(out->lines, sizeof(out->lines), parts[3]);
+    en_safe_copy(out->meaning, sizeof(out->meaning), (np >= 5 && parts[4][0]) ? parts[4] : "跟着小伙伴一句一句大声诵读吧！");
     return true;
 }
 
@@ -1360,7 +1360,7 @@ static bool find_poem_in_ext_bank(const char *target_title, CustomPoemBuf *out)
     if (!target_title || !target_title[0]) return false;
     FILE *f = fopen("/mnt/udisk/poem_bank.txt", "r");
     if (!f) return false;
-    char line[1024];
+    char line[2048];
     bool found = false;
     int best_score = 0;
     CustomPoemBuf best;
@@ -1389,7 +1389,7 @@ static int count_ext_poems(const char *grade_filter)
     FILE *f = fopen("/mnt/udisk/poem_bank.txt", "r");
     if (!f) return 0;
     int cnt = 0;
-    char line[1024];
+    char line[2048];
     while (fgets(line, sizeof(line), f)) {
         char *nl = strpbrk(line, "\r\n");
         if (nl) *nl = '\0';
@@ -1407,7 +1407,7 @@ static bool load_ext_poem_at(const char *grade_filter, int target_idx, CustomPoe
     FILE *f = fopen("/mnt/udisk/poem_bank.txt", "r");
     if (!f) return false;
     int idx = 0;
-    char line[1024];
+    char line[2048];
     while (fgets(line, sizeof(line), f)) {
         char *nl = strpbrk(line, "\r\n");
         if (nl) *nl = '\0';
@@ -1438,10 +1438,10 @@ static bool parse_custom_poem_line(char *line, CustomPoemBuf *out)
             parts[np++] = p;
         }
         if (np < 3 || !parts[0][0] || !parts[2][0]) return false;
-        snprintf(out->title, sizeof(out->title), "%s", parts[0]);
-        snprintf(out->author, sizeof(out->author), "%s", parts[1][0] ? parts[1] : "家长定制");
-        snprintf(out->lines, sizeof(out->lines), "%s", parts[2]);
-        snprintf(out->meaning, sizeof(out->meaning), "%s", (np >= 4 && parts[3][0]) ? parts[3] : "跟着小伙伴一句一句大声背诵吧！");
+        en_safe_copy(out->title, sizeof(out->title), parts[0]);
+        en_safe_copy(out->author, sizeof(out->author), parts[1][0] ? parts[1] : "家长定制");
+        en_safe_copy(out->lines, sizeof(out->lines), parts[2]);
+        en_safe_copy(out->meaning, sizeof(out->meaning), (np >= 4 && parts[3][0]) ? parts[3] : "跟着小伙伴一句一句大声背诵吧！");
         return true;
     }
     char *parts[7] = {0};
@@ -1453,10 +1453,14 @@ static bool parse_custom_poem_line(char *line, CustomPoemBuf *out)
         parts[np++] = p;
     }
     if (np < 6 || !parts[0][0]) return false;
-    snprintf(out->title, sizeof(out->title), "%s", parts[0]);
-    snprintf(out->author, sizeof(out->author), "%s", parts[1][0] ? parts[1] : "家长定制");
-    snprintf(out->lines, sizeof(out->lines), "%s|%s|%s|%s", parts[2], parts[3], parts[4], parts[5]);
-    snprintf(out->meaning, sizeof(out->meaning), "%s", (np >= 7 && parts[6][0]) ? parts[6] : "跟着小伙伴一句一句大声背诵吧！");
+    en_safe_copy(out->title, sizeof(out->title), parts[0]);
+    en_safe_copy(out->author, sizeof(out->author), parts[1][0] ? parts[1] : "家长定制");
+    {
+        char lb[512];
+        snprintf(lb, sizeof(lb), "%s|%s|%s|%s", parts[2], parts[3], parts[4], parts[5]);
+        en_safe_copy(out->lines, sizeof(out->lines), lb);
+    }
+    en_safe_copy(out->meaning, sizeof(out->meaning), (np >= 7 && parts[6][0]) ? parts[6] : "跟着小伙伴一句一句大声背诵吧！");
     return true;
 }
 
@@ -1465,7 +1469,7 @@ static bool load_custom_poem(const char *target_title, CustomPoemBuf *out)
 {
     FILE *f = fopen("/mnt/udisk/custom_poems.txt", "r");
     if (!f) return false;
-    char line[512];
+    char line[2048];
     bool want = (target_title && target_title[0]);
     bool found = false;
     int best_score = 0;
@@ -1497,7 +1501,7 @@ static int count_custom_poems(void)
     FILE *f = fopen("/mnt/udisk/custom_poems.txt", "r");
     if (!f) return 0;
     int cnt = 0;
-    char line[512];
+    char line[2048];
     while (fgets(line, sizeof(line), f)) {
         char *nl = strpbrk(line, "\r\n");
         if (nl) *nl = '\0';
@@ -1515,7 +1519,7 @@ static bool load_custom_poem_at(int target_idx, CustomPoemBuf *out)
     FILE *f = fopen("/mnt/udisk/custom_poems.txt", "r");
     if (!f) return false;
     int idx = 0;
-    char line[512];
+    char line[2048];
     while (fgets(line, sizeof(line), f)) {
         char *nl = strpbrk(line, "\r\n");
         if (nl) *nl = '\0';
