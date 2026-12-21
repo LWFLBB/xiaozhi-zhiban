@@ -197,8 +197,10 @@ typedef struct {
     int streak;
     char last_date[16];     /* YYYY-MM-DD */
     int hanzi_today;
-    char mastered[2048];    /* 逗号分隔已掌握汉字 */
-    char review[512];       /* 逗号分隔待复习汉字 */
+    char mastered[2048];      /* 逗号分隔已掌握汉字 */
+    char review[512];         /* 逗号分隔待复习汉字 */
+    char mastered_en[1024];   /* 逗号分隔已掌握英语单词 */
+    char mastered_poem[1024]; /* 逗号分隔已掌握古诗标题 */
 } StudyLedger;
 
 static void get_bj_now(struct tm *out_tm)
@@ -341,6 +343,8 @@ static void ledger_load(StudyLedger *l)
             else if (strncmp(line, "hanzi_today=", 12) == 0) l->hanzi_today = atoi(line + 12);
             else if (strncmp(line, "mastered=", 9) == 0) snprintf(l->mastered, sizeof(l->mastered), "%s", line + 9);
             else if (strncmp(line, "review=", 7) == 0) snprintf(l->review, sizeof(l->review), "%s", line + 7);
+            else if (strncmp(line, "mastered_en=", 12) == 0) snprintf(l->mastered_en, sizeof(l->mastered_en), "%s", line + 12);
+            else if (strncmp(line, "mastered_poem=", 14) == 0) snprintf(l->mastered_poem, sizeof(l->mastered_poem), "%s", line + 14);
         }
         fclose(f);
     }
@@ -381,6 +385,8 @@ static void ledger_save(const StudyLedger *l)
     fprintf(f, "hanzi_today=%d\n", l->hanzi_today);
     fprintf(f, "mastered=%s\n", l->mastered);
     fprintf(f, "review=%s\n", l->review);
+    fprintf(f, "mastered_en=%s\n", l->mastered_en);
+    fprintf(f, "mastered_poem=%s\n", l->mastered_poem);
     fflush(f);
     fclose(f);
     rename(LEDGER_TMP, LEDGER_PATH);
@@ -1708,18 +1714,23 @@ int study_poem_exec(const char *action, const char *title, const char *author,
         int ext_cnt = count_ext_poems(grade_filter);
         int bank_cnt = (ext_cnt > 0) ? ext_cnt : POEM_BANK_COUNT;
         int total_pool = custom_cnt + bank_cnt;
-        int idx = g_poem_cursor % total_pool;
-        g_poem_cursor++;
-        if (idx < custom_cnt && load_custom_poem_at(idx, &cpbuf)) {
-            cpitem.title = cpbuf.title; cpitem.author = cpbuf.author;
-            cpitem.lines = cpbuf.lines; cpitem.meaning = cpbuf.meaning;
-            item = &cpitem;
-        } else if (ext_cnt > 0 && load_ext_poem_at(grade_filter, idx >= custom_cnt ? idx - custom_cnt : idx, &cpbuf)) {
-            cpitem.title = cpbuf.title; cpitem.author = cpbuf.author;
-            cpitem.lines = cpbuf.lines; cpitem.meaning = cpbuf.meaning;
-            item = &cpitem;
-        } else {
-            item = &g_poem_bank[(idx >= custom_cnt ? idx - custom_cnt : idx) % POEM_BANK_COUNT];
+        for (int tries = 0; tries < total_pool; tries++) {
+            int idx = g_poem_cursor % total_pool;
+            g_poem_cursor++;
+            const PoemItem *cand = NULL;
+            if (idx < custom_cnt && load_custom_poem_at(idx, &cpbuf)) {
+                cpitem.title = cpbuf.title; cpitem.author = cpbuf.author;
+                cpitem.lines = cpbuf.lines; cpitem.meaning = cpbuf.meaning;
+                cand = &cpitem;
+            } else if (ext_cnt > 0 && load_ext_poem_at(grade_filter, idx >= custom_cnt ? idx - custom_cnt : idx, &cpbuf)) {
+                cpitem.title = cpbuf.title; cpitem.author = cpbuf.author;
+                cpitem.lines = cpbuf.lines; cpitem.meaning = cpbuf.meaning;
+                cand = &cpitem;
+            } else {
+                cand = &g_poem_bank[(idx >= custom_cnt ? idx - custom_cnt : idx) % POEM_BANK_COUNT];
+            }
+            item = cand;
+            if (!cand || !cand->title || !csv_contains(l.mastered_poem, cand->title)) break;
         }
     }
 
@@ -1731,13 +1742,15 @@ int study_poem_exec(const char *action, const char *title, const char *author,
     const char *use_mean = (meaning && meaning[0]) ? meaning : (item ? item->meaning : def_mean);
 
     if (action && strcmp(action, "master") == 0) {
-        if (use_title[0] && strcmp(g_poem_reward_title, use_title) == 0) {
+        if ((use_title[0] && strcmp(g_poem_reward_title, use_title) == 0) ||
+            (use_title[0] && csv_contains(l.mastered_poem, use_title))) {
             snprintf(out, out_sz,
-                     "《%s》刚刚已经奖励过啦，不重复加金星（现在累计%d颗金星）。"
-                     "可以调用 self.study.poem(action=\"next\") 学下一首，或 action=\"close\" 退出。",
-                     use_title, l.stars);
+                     "《%s》已经掌握拿过金星啦，不重复加金星（现在累计%d颗金星）。"
+                     "若%s说要/继续，立刻调用 self.study.poem(action=\"next\") 学下一首新诗，或 action=\"close\" 退出。",
+                     use_title, l.stars, prof.child_name);
             return 0;
         }
+        if (use_title[0]) csv_add(l.mastered_poem, sizeof(l.mastered_poem), use_title);
         l.stars++;
         ledger_touch_checkin(&l);
         ledger_save(&l);
@@ -2185,13 +2198,15 @@ int study_english_exec(const char *action, const char *word, const char *level,
             has_ho = false;
         }
         const char *mw = (word && word[0]) ? word : "这个单词";
-        if (mw[0] && strcasecmp(g_en_reward_word, mw) == 0) {
+        if ((mw[0] && strcasecmp(g_en_reward_word, mw) == 0) ||
+            (word && word[0] && csv_contains(l.mastered_en, mw))) {
             snprintf(out, out_sz,
-                     "单词 %s 刚刚已经奖励过啦，不重复加金星（现在累计%d颗金星）。"
-                     "可以调用 self.study.english(action=\"next\") 学下一个单词，或 action=\"close\" 退出。",
-                     mw, l.stars);
+                     "单词 %s 已经掌握拿过金星啦，不重复加金星（现在累计%d颗金星）。"
+                     "若%s说要/继续，立刻调用 self.study.english(action=\"next\") 学下一个新单词，或 action=\"close\" 退出。",
+                     mw, l.stars, prof.child_name);
             return 0;
         }
+        if (word && word[0]) csv_add(l.mastered_en, sizeof(l.mastered_en), mw);
         l.stars++;
         ledger_touch_checkin(&l);
         ledger_save(&l);
@@ -2273,11 +2288,17 @@ int study_english_exec(const char *action, const char *word, const char *level,
             en_scan_file(EN_BUILTIN_PATH, EN_BUILTIN_CAP, 0, "all", NULL, -1, &picked, &total);
         }
         if (total > 0) {
-            int pick = g_en_voice_idx % total;
+            int pick = 0;
+            for (int tries = 0; tries < total; tries++) {
+                int cand_idx = (g_en_voice_idx + tries) % total;
+                int cur = 0;
+                memset(&picked, 0, sizeof(picked));
+                en_scan_file(EN_CUSTOM_PATH, EN_CUSTOM_CAP, 1, active_lv, NULL, cand_idx, &picked, &cur);
+                en_scan_file(EN_BUILTIN_PATH, EN_BUILTIN_CAP, 0, active_lv, NULL, cand_idx, &picked, &cur);
+                pick = cand_idx;
+                if (!picked.word[0] || !csv_contains(l.mastered_en, picked.word)) break;
+            }
             if (action && strcmp(action, "next") == 0) g_en_voice_idx = (pick + 1) % total;
-            int cur = 0;
-            en_scan_file(EN_CUSTOM_PATH, EN_CUSTOM_CAP, 1, active_lv, NULL, pick, &picked, &cur);
-            en_scan_file(EN_BUILTIN_PATH, EN_BUILTIN_CAP, 0, active_lv, NULL, pick, &picked, &cur);
             idx_show = pick + 1;
             got = picked.word[0] ? 1 : 0;
         }
