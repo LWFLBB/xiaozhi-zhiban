@@ -2357,6 +2357,9 @@ int study_english_exec(const char *action, const char *word, const char *level,
     return 0;
 }
 
+#define PINYIN_MASTER_COOLDOWN_SEC 8
+static long g_pinyin_last_master_ts = 0;
+
 int study_pinyin_exec(const char *action, const char *letter,
                       char *out, size_t out_sz)
 {
@@ -2386,6 +2389,12 @@ int study_pinyin_exec(const char *action, const char *letter,
     }
 
     if (action && strcmp(action, "master") == 0) {
+        if (g_pinyin_last_master_ts > 0 && ts - g_pinyin_last_master_ts < PINYIN_MASTER_COOLDOWN_SEC) {
+            snprintf(out, out_sz, "这个刚刚奖励过金星啦，先带%s学下一个拼音内容，读完新的再奖励哦（现在累计%d颗）。",
+                     prof.child_name, l.stars);
+            return 0;
+        }
+        g_pinyin_last_master_ts = ts;
         l.stars += 1;
         ledger_touch_checkin(&l);
         ledger_save(&l);
@@ -2402,14 +2411,14 @@ int study_pinyin_exec(const char *action, const char *letter,
     if (has_ho) {
         char cat[32] = {0}, lstr[48] = {0}, rhyme[128] = {0}, sample[128] = {0}, blend[32] = {0};
         int tab = 0, tone = 1, valid = 1;
-        json_get_str(handoff, "cat", cat, sizeof(cat));
-        json_get_str(handoff, "letter", lstr, sizeof(lstr));
-        json_get_str(handoff, "rhyme", rhyme, sizeof(rhyme));
-        json_get_str(handoff, "sample", sample, sizeof(sample));
-        json_get_str(handoff, "blend", blend, sizeof(blend));
-        tab = json_get_int(handoff, "tab", 0);
-        tone = json_get_int(handoff, "tone", 1);
-        valid = json_get_int(handoff, "valid", 1);
+        json_get_string(handoff, "cat", cat, sizeof(cat));
+        json_get_string(handoff, "letter", lstr, sizeof(lstr));
+        json_get_string(handoff, "rhyme", rhyme, sizeof(rhyme));
+        json_get_string(handoff, "sample", sample, sizeof(sample));
+        json_get_string(handoff, "blend", blend, sizeof(blend));
+        json_get_int(handoff, "tab", &tab);
+        json_get_int(handoff, "tone", &tone);
+        json_get_int(handoff, "valid", &valid);
 
         if (tab == 1) {
             if (valid && blend[0]) {
