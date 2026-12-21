@@ -58,4 +58,7 @@ int study_poem_exec(const char *action, const char *title, const char *author,
 int study_english_exec(const char *action, const char *word, const char *level,
                        int quiz, char *out, size_t out_sz);
 
+int study_pinyin_exec(const char *action, const char *letter,
+                      char *out, size_t out_sz);
+
 #endif /* STUDY_MODULE_H */

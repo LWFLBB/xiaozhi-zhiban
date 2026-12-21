@@ -2335,3 +2335,84 @@ int study_english_exec(const char *action, const char *word, const char *level,
     PLOG_I("STUDY", "english %s -> %s (%s, quiz=%d)", action ? action : "show", picked.word, picked.level, is_quiz);
     return 0;
 }
+
+int study_pinyin_exec(const char *action, const char *letter,
+                      char *out, size_t out_sz)
+{
+    (void)letter;
+    if (!study_trial_allow(action, out, out_sz)) {
+        return 0;
+    }
+
+    StudyProfile prof;
+    profile_load(&prof);
+    StudyLedger l;
+    ledger_load(&l);
+    long ts = (long)time(NULL);
+
+    char handoff[2560] = {0};
+    bool has_ho = study_handoff_read("pinyin", handoff, sizeof(handoff));
+    if (has_ho) study_from_hub_update(handoff);
+
+    if (action && strcmp(action, "close") == 0) {
+        char jbuf[128];
+        snprintf(jbuf, sizeof(jbuf), "{\"mode\":\"none\",\"ts\":%ld}\n", ts);
+        write_card_json(jbuf);
+        study_from_hub_clear();
+        study_handoff_drop();
+        snprintf(out, out_sz, "已关闭拼音乐园，回到桌面时钟。");
+        return 0;
+    }
+
+    if (action && strcmp(action, "master") == 0) {
+        l.stars += 1;
+        ledger_touch_checkin(&l);
+        ledger_save(&l);
+        char jbuf[256];
+        snprintf(jbuf, sizeof(jbuf),
+                 "{\"mode\":\"reward\",\"ts\":%ld,\"title\":\"拼音小达人！\",\"sub\":\"+1 颗小金星\",\"stars\":%d}\n",
+                 ts, l.stars);
+        write_card_json(jbuf);
+        snprintf(out, out_sz, "太棒了！%s读得非常标准，奖励1颗小金星（累计%d颗）！请热情夸奖鼓励一下。",
+                 prof.child_name, l.stars);
+        return 0;
+    }
+
+    if (has_ho) {
+        char cat[32] = {0}, lstr[48] = {0}, rhyme[128] = {0}, sample[128] = {0}, blend[32] = {0};
+        int tab = 0, tone = 1, valid = 1;
+        json_get_str(handoff, "cat", cat, sizeof(cat));
+        json_get_str(handoff, "letter", lstr, sizeof(lstr));
+        json_get_str(handoff, "rhyme", rhyme, sizeof(rhyme));
+        json_get_str(handoff, "sample", sample, sizeof(sample));
+        json_get_str(handoff, "blend", blend, sizeof(blend));
+        tab = json_get_int(handoff, "tab", 0);
+        tone = json_get_int(handoff, "tone", 1);
+        valid = json_get_int(handoff, "valid", 1);
+
+        if (tab == 1) {
+            if (valid && blend[0]) {
+                snprintf(out, out_sz,
+                         "当前屏幕正在玩拼音拼读积木：%s 拼成第%d声「%s」。请先用普通话慢速带读声母和韵母，再拼出「%s」并组一个常用词，最后邀请%s大声跟读！",
+                         lstr[0] ? lstr : "声母和韵母", tone, blend, blend, prof.child_name);
+            } else {
+                snprintf(out, out_sz,
+                         "当前屏幕选中的 %s 不能拼成合法普通话音节，请温柔提醒%s换一个韵母积木试试看！",
+                         lstr[0] ? lstr : "声母和韵母", prof.child_name);
+            }
+        } else {
+            snprintf(out, out_sz,
+                     "当前屏幕正在学习小学拼音（%s）：「%s」（第%d声，顺口溜：%s，例词：%s）。请用亲切生动的语气带%s读一遍，念一遍顺口溜和例词，再请%s跟读！",
+                     cat[0] ? cat : "拼音", lstr[0] ? lstr : "b", tone,
+                     rhyme[0] ? rhyme : "大声拼读", sample[0] ? sample : "练习拼读",
+                     prof.child_name, prof.child_name);
+        }
+        PLOG_I("STUDY", "pinyin handoff tab=%d letter=%s blend=%s", tab, lstr, blend);
+        return 0;
+    }
+
+    snprintf(out, out_sz,
+             "请用生动可爱的语气陪%s一起学汉语拼音！可以从声母 b p m f 开始，教顺口溜并请%s跟读。",
+             prof.child_name, prof.child_name);
+    return 0;
+}
