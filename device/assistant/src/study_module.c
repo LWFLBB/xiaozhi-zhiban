@@ -874,6 +874,13 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
             snprintf(out, out_sz, "missing char to master");
             return -1;
         }
+        if (csv_contains(l.mastered, ch)) {
+            snprintf(out, out_sz,
+                     "「%s」字已经掌握过啦，不重复奖励金星，现在累计%d颗金星。"
+                     "可继续调用 self.study.hanzi(action=\"next\") 学下一个新字，或 action=\"close\" 退出。",
+                     ch, l.stars);
+            return 0;
+        }
         csv_add(l.mastered, sizeof(l.mastered), ch);
         csv_remove(l.review, sizeof(l.review), ch);
         l.stars++;
@@ -1003,6 +1010,11 @@ static int math_rand_range(int lo, int hi) {
 }
 
 static int g_math_last_a = 8, g_math_last_b = 5;
+/* 奖励幂等保护：同一道题/同一首诗/同一个单词不重复加星 */
+static int g_math_reward_a = -1, g_math_reward_b = -1;
+static char g_math_reward_op = 0;
+static char g_poem_reward_title[64] = {0};
+static char g_en_reward_word[48] = {0};
 static char g_math_last_op = '+';
 
 static void math_pick_from_cfg(const MathCfg *cfg, int *oa, int *ob, char *oop) {
@@ -1123,6 +1135,9 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
         g_math_last_a = a;
         g_math_last_b = b;
         g_math_last_op = use_op;
+        g_math_reward_a = -1;
+        g_math_reward_b = -1;
+        g_math_reward_op = 0;
         int ans = math_calc_ans(a, b, use_op);
 
         char jbuf[768];
@@ -1172,9 +1187,19 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
     int ans = math_calc_ans(a, b, use_op);
 
     if (action && strcmp(action, "correct") == 0) {
+        if (a == g_math_reward_a && b == g_math_reward_b && use_op == g_math_reward_op) {
+            snprintf(out, out_sz,
+                     "这道题 %d %s %d 已经奖励过啦，不能重复领金星（现在累计%d颗金星）。"
+                     "请直接调用 self.study.math(action=\"next\") 出下一题。",
+                     a, math_op_spoken(use_op), b, l.stars);
+            return 0;
+        }
         l.stars++;
         ledger_touch_checkin(&l);
         ledger_save(&l);
+        g_math_reward_a = a;
+        g_math_reward_b = b;
+        g_math_reward_op = use_op;
 
         char disp_op = (use_op == '*') ? 'x' : use_op;
         char jbuf[512];
@@ -1645,9 +1670,17 @@ int study_poem_exec(const char *action, const char *title, const char *author,
     const char *use_mean = (meaning && meaning[0]) ? meaning : (item ? item->meaning : def_mean);
 
     if (action && strcmp(action, "master") == 0) {
+        if (use_title[0] && strcmp(g_poem_reward_title, use_title) == 0) {
+            snprintf(out, out_sz,
+                     "《%s》刚刚已经奖励过啦，不重复加金星（现在累计%d颗金星）。"
+                     "可以调用 self.study.poem(action=\"next\") 学下一首，或 action=\"close\" 退出。",
+                     use_title, l.stars);
+            return 0;
+        }
         l.stars++;
         ledger_touch_checkin(&l);
         ledger_save(&l);
+        en_safe_copy(g_poem_reward_title, sizeof(g_poem_reward_title), use_title);
 
         char jbuf[512];
         char e_t[64];
@@ -2091,10 +2124,18 @@ int study_english_exec(const char *action, const char *word, const char *level,
             study_handoff_drop();
             has_ho = false;
         }
+        const char *mw = (word && word[0]) ? word : "这个单词";
+        if (mw[0] && strcasecmp(g_en_reward_word, mw) == 0) {
+            snprintf(out, out_sz,
+                     "单词 %s 刚刚已经奖励过啦，不重复加金星（现在累计%d颗金星）。"
+                     "可以调用 self.study.english(action=\"next\") 学下一个单词，或 action=\"close\" 退出。",
+                     mw, l.stars);
+            return 0;
+        }
         l.stars++;
         ledger_touch_checkin(&l);
         ledger_save(&l);
-        const char *mw = (word && word[0]) ? word : "这个单词";
+        en_safe_copy(g_en_reward_word, sizeof(g_en_reward_word), mw);
         char ew[48];
         json_escape(mw, ew, sizeof(ew));
         char jbuf[512];

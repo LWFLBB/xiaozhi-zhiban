@@ -2670,8 +2670,10 @@ static int handle_study_file(int client_fd, const char *method, const char *quer
         }
         if (content_length < 0 || content_length > 512 * 1024)
             return send_error(client_fd, 400, "Invalid content length");
-        char tmp_path[256];
-        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", fpath);
+        char tmp_path[300];
+        static unsigned long s_tmp_seq = 0;
+        unsigned long seq = ++s_tmp_seq;
+        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d.%lu", fpath, (int)getpid(), seq);
         int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) return send_error(client_fd, 500, "Cannot write file");
 
