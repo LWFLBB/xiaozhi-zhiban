@@ -1254,7 +1254,7 @@ static void poem_norm_title(const char *in, char *out, size_t out_sz)
     size_t j = 0;
     const unsigned char *p = (const unsigned char *)in;
     while (*p && j + 1 < out_sz) {
-        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',' || *p == '，') { p++; continue; }
+        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') { p++; continue; }
         if (p[0] == 0xE3 && (p[1] == 0x80) &&
             (p[2] == 0x8A || p[2] == 0x8B || p[2] == 0x88 || p[2] == 0x89 ||
              p[2] == 0x8C || p[2] == 0x8D || p[2] == 0x8E || p[2] == 0x8F)) {
