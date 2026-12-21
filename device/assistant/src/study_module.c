@@ -395,6 +395,82 @@ static const HanziItem *find_in_bank(const char *ch)
     return NULL;
 }
 
+static void en_safe_copy(char *dst, size_t dst_sz, const char *src);
+
+/* 统计识字池（119 内置 + 自定义去重，自定义与内置同字只算一次）与真实已掌握数 */
+static void hanzi_trim(char *s)
+{
+    size_t n = strlen(s);
+    while (n > 0 && (s[n-1] == ' ' || s[n-1] == '\t' || s[n-1] == '\r' || s[n-1] == '\n')) s[--n] = '\0';
+    char *p = s;
+    while (*p == ' ' || *p == '\t') p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+}
+
+static void hanzi_pool_stats(const StudyLedger *l, int *out_mastered, int *out_total)
+{
+    static char seen[200][16];
+    int custom_cnt = 0;
+    FILE *f = fopen("/mnt/udisk/custom_hanzi.txt", "r");
+    if (f) {
+        char line[1024];
+        while (fgets(line, sizeof(line), f) && custom_cnt < 200) {
+            if ((unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB && (unsigned char)line[2] == 0xBF)
+                memmove(line, line + 3, strlen(line + 3) + 1);
+            char *nl = strpbrk(line, "\r\n");
+            if (nl) *nl = '\0';
+            hanzi_trim(line);
+            if (!line[0] || line[0] == '#') continue;
+            char *bar = strchr(line, '|');
+            if (!bar) continue;
+            *bar = '\0';
+            char ch[16];
+            en_safe_copy(ch, sizeof(ch), line);
+            hanzi_trim(ch);
+            if (!ch[0]) continue;
+            bool dup = false;
+            for (int i = 0; i < custom_cnt; i++) {
+                if (strcmp(seen[i], ch) == 0) { dup = true; break; }
+            }
+            if (dup) continue;
+            snprintf(seen[custom_cnt], sizeof(seen[custom_cnt]), "%s", ch);
+            custom_cnt++;
+        }
+        fclose(f);
+    }
+    int extra = 0;
+    for (int i = 0; i < custom_cnt; i++) {
+        if (!find_in_bank(seen[i])) extra++;
+    }
+    int total = HANZI_BANK_COUNT + extra;
+    int mastered = 0;
+    const char *p = l ? l->mastered : "";
+    while (p && *p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        char tok[16];
+        if (len > 0) {
+            if (len >= sizeof(tok)) len = sizeof(tok) - 1;
+            memcpy(tok, p, len);
+            tok[len] = '\0';
+            hanzi_trim(tok);
+            if (tok[0]) {
+                bool in_pool = find_in_bank(tok) != NULL;
+                if (!in_pool) {
+                    for (int i = 0; i < custom_cnt; i++) {
+                        if (strcmp(seen[i], tok) == 0) { in_pool = true; break; }
+                    }
+                }
+                if (in_pool) mastered++;
+            }
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+    if (out_mastered) *out_mastered = mastered;
+    if (out_total) *out_total = total;
+}
+
 typedef struct {
     char ch[16];
     char pinyin[48];
@@ -605,7 +681,8 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
     ledger_load(&l);
     profile_load(&prof);
     long ts = (long)time(NULL);
-    int mastered_cnt = csv_count(l.mastered);
+    int mastered_cnt = 0, hanzi_total = HANZI_BANK_COUNT;
+    hanzi_pool_stats(&l, &mastered_cnt, &hanzi_total);
 
     char handoff[2560] = {0};
     bool has_ho = study_handoff_read("hanzi", handoff, sizeof(handoff));
@@ -695,7 +772,7 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
                  "\"words\":\"%s\",\"hint\":\"%s\",\"quiz\":%d,\"stars\":%d,"
                  "\"mastered\":%d,\"total\":%d,\"streak\":%d}\n",
                  study_from_hub_flag(), ts, e_ch, e_py, e_wd, e_ht, quiz ? 1 : 0, l.stars,
-                 mastered_cnt, HANZI_BANK_COUNT, l.streak);
+                 mastered_cnt, hanzi_total, l.streak);
         write_card_json(jbuf);
 
         (void)used_ho;
@@ -703,7 +780,7 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
                  "已在屏幕米字格展示%s汉字「%s」(拼音:%s, 组词:%s, 字理:%s)。"
                  "当前已掌握%d/%d字, 金星%d颗。请用生动有趣的话教%s认这个字并引导跟读或造句。",
                  is_review ? "复习" : "新", pick->ch, pick->pinyin,
-                 pick->words, pick->hint, mastered_cnt, HANZI_BANK_COUNT, l.stars, prof.child_name);
+                 pick->words, pick->hint, mastered_cnt, hanzi_total, l.stars, prof.child_name);
         PLOG_I("STUDY", "hanzi next -> %s (quiz=%d)", pick->ch, quiz);
         return 0;
     }
@@ -768,7 +845,7 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
                  "\"words\":\"%s\",\"hint\":\"%s\",\"quiz\":%d,\"stars\":%d,"
                  "\"mastered\":%d,\"total\":%d,\"streak\":%d}\n",
                  study_from_hub_flag(), ts, e_ch, e_py, e_wd, e_ht, quiz ? 1 : 0, l.stars,
-                 mastered_cnt, HANZI_BANK_COUNT, l.streak);
+                 mastered_cnt, hanzi_total, l.streak);
         write_card_json(jbuf);
 
         if (quiz) {
@@ -795,7 +872,7 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
         l.hanzi_today++;
         ledger_touch_checkin(&l);
         ledger_save(&l);
-        mastered_cnt = csv_count(l.mastered);
+        hanzi_pool_stats(&l, &mastered_cnt, &hanzi_total);
 
         char jbuf[512];
         char e_ch[32];
@@ -830,7 +907,7 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
         snprintf(out, out_sz,
                  "学习账本：已掌握%d/%d个小学必学汉字，累计%d颗金星，连续打卡%d天。"
                  "今日识字：%d个。待复习：%s。",
-                 mastered_cnt, HANZI_BANK_COUNT, l.stars, l.streak,
+                 mastered_cnt, hanzi_total, l.stars, l.streak,
                  l.hanzi_today,
                  l.review[0] ? l.review : "无");
         return 0;
