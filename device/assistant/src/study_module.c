@@ -827,20 +827,22 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
             custom_item.hint = hh[0] ? custom_buf.hint : "";
             item = &custom_item;
         }
-        if (!item && load_custom_hanzi(ch, "", &custom_buf)) {
-            custom_item.ch = custom_buf.ch;
-            custom_item.pinyin = custom_buf.pinyin;
-            custom_item.words = custom_buf.words;
-            custom_item.hint = custom_buf.hint;
-            item = &custom_item;
-        } else {
-            item = find_in_bank(ch);
+        if (!item) {
+            if (load_custom_hanzi(ch, "", &custom_buf)) {
+                custom_item.ch = custom_buf.ch;
+                custom_item.pinyin = custom_buf.pinyin;
+                custom_item.words = custom_buf.words;
+                custom_item.hint = custom_buf.hint;
+                item = &custom_item;
+            } else {
+                item = find_in_bank(ch);
+            }
         }
         char def_ht[96];
         snprintf(def_ht, sizeof(def_ht), "跟着%s一起大声读出来", prof.bot_name);
         const char *use_py = (pinyin && pinyin[0]) ? pinyin : (item ? item->pinyin : "");
         const char *use_wd = (words && words[0]) ? words : (item ? item->words : "");
-        const char *use_ht = (hint && hint[0]) ? hint : (item ? item->hint : def_ht);
+        const char *use_ht = (hint && hint[0]) ? hint : ((item && item->hint[0]) ? item->hint : def_ht);
 
         char jbuf[1024];
         char e_ch[32], e_py[64], e_wd[160], e_ht[256];
@@ -1809,7 +1811,7 @@ static bool en_valid_word_chars(const char *w)
 
 static bool en_parse_line(const char *raw, int is_custom, EnWordBuf *out)
 {
-    char line[360];
+    char line[512];
     size_t i = 0, j = 0;
     if ((unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF) {
         i = 3;
@@ -1935,7 +1937,7 @@ static void en_refresh_custom_cache(void)
     if (mt == 0 || fsz == 0 || fsz > EN_CUSTOM_CAP) return;
     FILE *f = fopen(EN_CUSTOM_PATH, "r");
     if (!f) return;
-    char raw[360];
+    char raw[512];
     EnWordBuf tmp;
     while (fgets(raw, sizeof(raw), f) && g_en_custom_cache_cnt < EN_CUSTOM_CACHE_MAX) {
         if (!en_parse_line(raw, 1, &tmp)) continue;
@@ -1982,7 +1984,7 @@ static int en_scan_file(const char *path, size_t max_bytes, int is_custom,
     if (stat(path, &st) != 0 || st.st_size <= 0 || (size_t)st.st_size > max_bytes) return 0;
     FILE *f = fopen(path, "r");
     if (!f) return 0;
-    char raw[360];
+    char raw[512];
     int found_exact = 0;
     EnWordBuf tmp;
     while (fgets(raw, sizeof(raw), f)) {
