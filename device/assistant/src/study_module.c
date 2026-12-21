@@ -1867,10 +1867,72 @@ static bool en_match_lv(const EnWordBuf *it, const char *lv)
     return strcasecmp(it->level, lv) == 0;
 }
 
+#define EN_CUSTOM_CACHE_MAX 500
+static EnWordBuf g_en_custom_cache[EN_CUSTOM_CACHE_MAX];
+static int g_en_custom_cache_cnt = 0;
+static time_t g_en_custom_cache_mtime = -1;
+static bool g_en_custom_cache_init = false;
+
+/* 自定义词库去重缓存（按单词忽略大小写保留首次出现），内置库中与自定义重名的词直接跳过 */
+static void en_refresh_custom_cache(void)
+{
+    struct stat st;
+    time_t mt = 0;
+    size_t fsz = 0;
+    if (stat(EN_CUSTOM_PATH, &st) == 0) {
+        mt = st.st_mtime;
+        fsz = (size_t)(st.st_size > 0 ? st.st_size : 0);
+    }
+    if (g_en_custom_cache_init && mt == g_en_custom_cache_mtime) return;
+    g_en_custom_cache_init = true;
+    g_en_custom_cache_mtime = mt;
+    g_en_custom_cache_cnt = 0;
+    if (mt == 0 || fsz == 0 || fsz > EN_CUSTOM_CAP) return;
+    FILE *f = fopen(EN_CUSTOM_PATH, "r");
+    if (!f) return;
+    char raw[360];
+    EnWordBuf tmp;
+    while (fgets(raw, sizeof(raw), f) && g_en_custom_cache_cnt < EN_CUSTOM_CACHE_MAX) {
+        if (!en_parse_line(raw, 1, &tmp)) continue;
+        bool dup = false;
+        for (int i = 0; i < g_en_custom_cache_cnt; i++) {
+            if (strcasecmp(g_en_custom_cache[i].word, tmp.word) == 0) { dup = true; break; }
+        }
+        if (dup) continue;
+        g_en_custom_cache[g_en_custom_cache_cnt++] = tmp;
+    }
+    fclose(f);
+}
+
+static bool en_word_in_custom_cache(const char *word)
+{
+    for (int i = 0; i < g_en_custom_cache_cnt; i++) {
+        if (strcasecmp(g_en_custom_cache[i].word, word) == 0) return true;
+    }
+    return false;
+}
+
 static int en_scan_file(const char *path, size_t max_bytes, int is_custom,
                         const char *lv, const char *target_word,
                         int pick_idx, EnWordBuf *picked, int *total_io)
 {
+    en_refresh_custom_cache();
+    if (is_custom) {
+        for (int i = 0; i < g_en_custom_cache_cnt; i++) {
+            EnWordBuf *tmp = &g_en_custom_cache[i];
+            if (target_word && target_word[0]) {
+                if (strcasecmp(tmp->word, target_word) == 0) {
+                    *picked = *tmp;
+                    return 1;
+                }
+                continue;
+            }
+            if (!en_match_lv(tmp, lv)) continue;
+            if (*total_io == pick_idx) *picked = *tmp;
+            (*total_io)++;
+        }
+        return 0;
+    }
     struct stat st;
     if (stat(path, &st) != 0 || st.st_size <= 0 || (size_t)st.st_size > max_bytes) return 0;
     FILE *f = fopen(path, "r");
@@ -1880,6 +1942,7 @@ static int en_scan_file(const char *path, size_t max_bytes, int is_custom,
     EnWordBuf tmp;
     while (fgets(raw, sizeof(raw), f)) {
         if (!en_parse_line(raw, is_custom, &tmp)) continue;
+        if (en_word_in_custom_cache(tmp.word)) continue;
         if (target_word && target_word[0]) {
             if (strcasecmp(tmp.word, target_word) == 0) {
                 *picked = tmp;
