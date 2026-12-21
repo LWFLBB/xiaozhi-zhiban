@@ -483,43 +483,51 @@ static bool load_custom_hanzi(const char *target_ch, const char *mastered_csv, C
 {
     FILE *f = fopen("/mnt/udisk/custom_hanzi.txt", "r");
     if (!f) return false;
-    char line[384];
+    char line[1024];
     while (fgets(line, sizeof(line), f)) {
+        if ((unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB && (unsigned char)line[2] == 0xBF)
+            memmove(line, line + 3, strlen(line + 3) + 1);
         char *nl = strpbrk(line, "\r\n");
         if (nl) *nl = '\0';
+        hanzi_trim(line);
         if (line[0] == '\0' || line[0] == '#') continue;
         char c[16] = {0}, py[48] = {0}, wd[128] = {0}, ht[192] = {0};
         char *p1 = strchr(line, '|');
         if (!p1) continue;
-        size_t l0 = (size_t)(p1 - line);
-        if (l0 == 0 || l0 >= sizeof(c)) continue;
-        memcpy(c, line, l0); c[l0] = '\0';
+        *p1 = '\0';
+        hanzi_trim(line);
+        en_safe_copy(c, sizeof(c), line);
+        if (c[0] == '\0') continue;
         if (target_ch && target_ch[0]) {
             if (strcmp(c, target_ch) != 0) continue;
         } else {
             if (csv_contains(mastered_csv, c)) continue;
         }
-        char *p2 = strchr(p1 + 1, '|');
+        char *rest = p1 + 1;
+        char *p2 = strchr(rest, '|');
         if (p2) {
-            size_t l1 = (size_t)(p2 - (p1 + 1));
-            if (l1 >= sizeof(py)) l1 = sizeof(py) - 1;
-            memcpy(py, p1 + 1, l1); py[l1] = '\0';
-            char *p3 = strchr(p2 + 1, '|');
+            *p2 = '\0';
+            hanzi_trim(rest);
+            en_safe_copy(py, sizeof(py), rest);
+            char *rest2 = p2 + 1;
+            char *p3 = strchr(rest2, '|');
             if (p3) {
-                size_t l2 = (size_t)(p3 - (p2 + 1));
-                if (l2 >= sizeof(wd)) l2 = sizeof(wd) - 1;
-                memcpy(wd, p2 + 1, l2); wd[l2] = '\0';
-                snprintf(ht, sizeof(ht), "%s", p3 + 1);
+                *p3 = '\0';
+                hanzi_trim(rest2);
+                en_safe_copy(wd, sizeof(wd), rest2);
+                en_safe_copy(ht, sizeof(ht), p3 + 1);
             } else {
-                snprintf(wd, sizeof(wd), "%s", p2 + 1);
+                hanzi_trim(rest2);
+                en_safe_copy(wd, sizeof(wd), rest2);
             }
         } else {
-            snprintf(py, sizeof(py), "%s", p1 + 1);
+            hanzi_trim(rest);
+            en_safe_copy(py, sizeof(py), rest);
         }
-        snprintf(out->ch, sizeof(out->ch), "%s", c);
-        snprintf(out->pinyin, sizeof(out->pinyin), "%s", py);
-        snprintf(out->words, sizeof(out->words), "%s", wd);
-        snprintf(out->hint, sizeof(out->hint), "%s", ht[0] ? ht : "爸爸妈妈定制的专属识字卡");
+        en_safe_copy(out->ch, sizeof(out->ch), c);
+        en_safe_copy(out->pinyin, sizeof(out->pinyin), py);
+        en_safe_copy(out->words, sizeof(out->words), wd);
+        en_safe_copy(out->hint, sizeof(out->hint), ht[0] ? ht : "爸爸妈妈定制的专属识字卡");
         fclose(f);
         return true;
     }
