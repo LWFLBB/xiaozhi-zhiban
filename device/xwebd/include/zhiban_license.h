@@ -354,7 +354,37 @@ static bool zb_read_valid_mac(char clean[13]) {
     return false;
 }
 
-static void zb_get_machine_id(char *out, size_t out_sz) {
+static bool zb_read_hw_serial(char serial[32]) {
+    memcpy(serial, "00000000", 9);
+    FILE *f = fopen("/proc/cmdline", "r");
+    if (!f) return false;
+    char cmd[1024] = {0};
+    size_t n = fread(cmd, 1, sizeof(cmd) - 1, f);
+    fclose(f);
+    cmd[n] = '\0';
+    const char *p = strstr(cmd, "androidboot.serialno=");
+    if (!p) return false;
+    p += 21;
+    char tmp[32] = {0};
+    int j = 0;
+    bool non_zero = false;
+    for (int i = 0; p[i] && p[i] != ' ' && p[i] != '\t' && p[i] != '\r' && p[i] != '\n' && j < 30; i++) {
+        char c = p[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')) {
+            if (c != '0') non_zero = true;
+            tmp[j++] = c;
+        }
+    }
+    tmp[j] = '\0';
+    if (j > 0 && non_zero) {
+        memcpy(serial, tmp, (size_t)j + 1);
+        return true;
+    }
+    return false;
+}
+
+static void zb_get_machine_id_v1(char *out, size_t out_sz) {
     char clean[13];
     zb_read_valid_mac(clean);
     uint32_t h = 2166136261u;
@@ -363,6 +393,25 @@ static void zb_get_machine_id(char *out, size_t out_sz) {
         h *= 16777619u;
     }
     snprintf(out, out_sz, "ZB-%08X", h);
+}
+
+static void zb_get_machine_id(char *out, size_t out_sz) {
+    char clean[13];
+    char serial[32];
+    zb_read_valid_mac(clean);
+    zb_read_hw_serial(serial);
+    uint32_t h = 2166136261u;
+    for (int i = 0; serial[i]; i++) {
+        h ^= (uint8_t)serial[i];
+        h *= 16777619u;
+    }
+    h ^= (uint8_t)':';
+    h *= 16777619u;
+    for (int i = 0; i < 12; i++) {
+        h ^= (uint8_t)clean[i];
+        h *= 16777619u;
+    }
+    snprintf(out, out_sz, "ZB2-%08X", h);
 }
 
 static int zb_b64url_val(char c) {
@@ -423,13 +472,8 @@ static bool zb_is_pro_activated(void) {
 
     char clean[13];
     bool mac_ready = zb_read_valid_mac(clean);
-    uint32_t h = 2166136261u;
-    for (int i = 0; i < 12; i++) {
-        h ^= (uint8_t)clean[i];
-        h *= 16777619u;
-    }
     char mid[32];
-    snprintf(mid, sizeof(mid), "ZB-%08X", h);
+    zb_get_machine_id(mid, sizeof(mid));
     if (mac_ready &&
         st.st_mtime == last_mtime &&
         st.st_ino == last_ino &&
@@ -446,6 +490,11 @@ static bool zb_is_pro_activated(void) {
     buf[n] = '\0';
 
     bool ok = zb_verify_license_token(buf, mid);
+    if (!ok) {
+        char mid_v1[32];
+        zb_get_machine_id_v1(mid_v1, sizeof(mid_v1));
+        ok = zb_verify_license_token(buf, mid_v1);
+    }
     if (mac_ready || ok) {
         last_mtime = st.st_mtime;
         last_ino = st.st_ino;
