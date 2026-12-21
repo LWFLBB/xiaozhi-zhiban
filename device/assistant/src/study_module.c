@@ -893,9 +893,9 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
         char e_ch[32];
         json_escape(ch, e_ch, sizeof(e_ch));
         snprintf(jbuf, sizeof(jbuf),
-                 "{\"mode\":\"reward\",\"ts\":%ld,\"title\":\"太棒啦！\","
+                 "{\"mode\":\"reward\",\"from_hub\":%d,\"ts\":%ld,\"title\":\"太棒啦！\","
                  "\"sub\":\"掌握「%s」字  +1 颗金星\",\"stars\":%d,\"streak\":%d}\n",
-                 ts, e_ch, l.stars, l.streak);
+                 study_from_hub_flag(), ts, e_ch, l.stars, l.streak);
         write_card_json(jbuf);
 
         snprintf(out, out_sz,
@@ -1204,9 +1204,9 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
         char disp_op = (use_op == '*') ? 'x' : use_op;
         char jbuf[512];
         snprintf(jbuf, sizeof(jbuf),
-                 "{\"mode\":\"reward\",\"ts\":%ld,\"title\":\"算对啦！\","
+                 "{\"mode\":\"reward\",\"from_hub\":%d,\"ts\":%ld,\"title\":\"算对啦！\","
                  "\"sub\":\"%d %c %d = %d  真聪明 +1 颗金星\",\"stars\":%d,\"streak\":%d}\n",
-                 ts, a, disp_op, b, ans, l.stars, l.streak);        write_card_json(jbuf);
+                 study_from_hub_flag(), ts, a, disp_op, b, ans, l.stars, l.streak);        write_card_json(jbuf);
 
         snprintf(out, out_sz,
                  "【请立刻大声读出结果页】算对啦！%d %s %d 等于 %d，真聪明，奖励1颗金星，现在累计%d颗金星啦！"
@@ -1686,9 +1686,9 @@ int study_poem_exec(const char *action, const char *title, const char *author,
         char e_t[64];
         json_escape(use_title, e_t, sizeof(e_t));
         snprintf(jbuf, sizeof(jbuf),
-                 "{\"mode\":\"reward\",\"ts\":%ld,\"title\":\"背得真棒！\","
+                 "{\"mode\":\"reward\",\"from_hub\":%d,\"ts\":%ld,\"title\":\"背得真棒！\","
                  "\"sub\":\"会背《%s》  +1 颗金星\",\"stars\":%d,\"streak\":%d}\n",
-                 ts, e_t, l.stars, l.streak);
+                 study_from_hub_flag(), ts, e_t, l.stars, l.streak);
         write_card_json(jbuf);
 
         snprintf(out, out_sz,
@@ -2140,9 +2140,9 @@ int study_english_exec(const char *action, const char *word, const char *level,
         json_escape(mw, ew, sizeof(ew));
         char jbuf[512];
         snprintf(jbuf, sizeof(jbuf),
-                 "{\"mode\":\"reward\",\"ts\":%ld,\"title\":\"读得真棒！\","
+                 "{\"mode\":\"reward\",\"from_hub\":%d,\"ts\":%ld,\"title\":\"读得真棒！\","
                  "\"sub\":\"掌握单词 %s  +1 颗金星\",\"stars\":%d,\"streak\":%d}\n",
-                 ts, ew, l.stars, l.streak);
+                 study_from_hub_flag(), ts, ew, l.stars, l.streak);
         write_card_json(jbuf);
         snprintf(out, out_sz,
                  "【请立刻大声读出结果页】太棒啦！学会单词 %s，奖励1颗金星，现在累计%d颗金星啦！"
