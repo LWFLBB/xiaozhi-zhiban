@@ -3623,12 +3623,22 @@ int main(int argc, char *argv[])
             xiaozhi_state_t cur = state_machine_get_state(&app->sm);
             if (cur == kStateIdle || cur == kStateSpeaking)
             {
+                if (cur == kStateSpeaking && app->player_initialized)
+                {
+                    app->player.aborted = true;
+                    audio_player_stop(&app->player);
+                }
                 app->pending_wakeup = 1;
                 app->pending_wakeup_type = 0;
             }
             else if (cur == kStateListening && app->pending_study_prompt[0] &&
                      protocol_handler_is_connected(&app->proto))
             {
+                if (app->player_initialized)
+                {
+                    app->player.aborted = true;
+                    audio_player_stop(&app->player);
+                }
                 if (app->recorder_initialized)
                 {
                     audio_recorder_module_stop_sending(&app->recorder_mod);
