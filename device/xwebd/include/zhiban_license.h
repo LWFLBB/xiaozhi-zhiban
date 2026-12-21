@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <sys/stat.h>
 
 /* 店主 Ed25519 公钥（32字节，只用于验签，反编译也无法推导出私钥） */
@@ -452,6 +453,35 @@ static bool zb_is_pro_activated(void) {
         cached_ok = ok;
     }
     return ok;
+}
+
+/* ==================== Lite 每日免费试吃配额（sair / xwebd / launcher 共用） ==================== */
+#define ZB_TRIAL_PATH    "/var/upgrade/study_trial.conf"
+#define ZB_TRIAL_PER_DAY 3
+
+/* 返回当日剩余免费出卡次数；跨天自动归零，配额文件由 sair 在出卡时写入 */
+static int zb_trial_left(void) {
+    char date[16] = {0};
+    int cnt = 0;
+    FILE *f = fopen(ZB_TRIAL_PATH, "r");
+    if (f) {
+        char line[64];
+        while (fgets(line, sizeof(line), f)) {
+            char *nl = strpbrk(line, "\r\n");
+            if (nl) *nl = '\0';
+            if (strncmp(line, "date=", 5) == 0) snprintf(date, sizeof(date), "%s", line + 5);
+            else if (strncmp(line, "cnt=", 4) == 0) cnt = atoi(line + 4);
+        }
+        fclose(f);
+    }
+    time_t now = time(NULL);
+    struct tm lt;
+    localtime_r(&now, &lt);
+    char today[16];
+    strftime(today, sizeof(today), "%Y-%m-%d", &lt);
+    if (strcmp(date, today) != 0) return ZB_TRIAL_PER_DAY;
+    int left = ZB_TRIAL_PER_DAY - cnt;
+    return left > 0 ? left : 0;
 }
 
 #endif /* ZHIBAN_LICENSE_H */

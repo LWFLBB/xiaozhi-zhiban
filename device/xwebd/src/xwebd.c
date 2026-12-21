@@ -2723,7 +2723,7 @@ static int handle_study_file(int client_fd, const char *method, const char *quer
 
 static int handle_study_preview(int client_fd, const char *body, int body_len) {
     if (!body || body_len <= 0) return send_error(client_fd, 400, "Empty body");
-    if (!strstr(body, "\"none\"") && !zb_is_pro_activated()) {
+    if (!strstr(body, "\"none\"") && !zb_is_pro_activated() && zb_trial_left() <= 0) {
         return send_error(client_fd, 403, "Pro edition required");
     }
     FILE *f = fopen("/tmp/study_card.json.tmp", "wb");

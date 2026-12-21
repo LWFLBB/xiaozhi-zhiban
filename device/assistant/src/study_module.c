@@ -20,6 +20,8 @@
 
 #define LEDGER_PATH  "/var/upgrade/study_ledger.conf"
 #define LEDGER_TMP   "/var/upgrade/study_ledger.conf.tmp"
+#define TRIAL_PATH   "/var/upgrade/study_trial.conf"
+#define TRIAL_PER_DAY 3
 #define PROFILE_PATH "/var/upgrade/profile.conf"
 #define CARD_PATH    "/tmp/study_card.json"
 #define CARD_TMP     "/tmp/study_card.json.tmp"
@@ -384,6 +386,66 @@ static void ledger_save(const StudyLedger *l)
     rename(LEDGER_TMP, LEDGER_PATH);
 }
 
+/* Lite 每日免费试吃：独立配额文件，不改动既有学习账本格式。
+ * 只有「出卡」动作扣次（next/空/show），同一张卡的追问、答题、掌握不再扣。
+ * 返回剩余次数；跨天自动清零。 */
+static int study_trial_left(void)
+{
+    char date[16] = {0};
+    int cnt = 0;
+    FILE *f = fopen(TRIAL_PATH, "r");
+    if (f) {
+        char line[64];
+        while (fgets(line, sizeof(line), f)) {
+            char *nl = strpbrk(line, "\r\n");
+            if (nl) *nl = '\0';
+            if (strncmp(line, "date=", 5) == 0) snprintf(date, sizeof(date), "%s", line + 5);
+            else if (strncmp(line, "cnt=", 4) == 0) cnt = atoi(line + 4);
+        }
+        fclose(f);
+    }
+    char today[16];
+    get_today_str(today, sizeof(today));
+    if (strcmp(date, today) != 0) return TRIAL_PER_DAY;
+    int left = TRIAL_PER_DAY - cnt;
+    return left > 0 ? left : 0;
+}
+
+/* 尝试消耗一次试吃；成功返回 true 并更新剩余次数 */
+static bool study_trial_consume(int *left_out)
+{
+    int left = study_trial_left();
+    if (left <= 0) {
+        if (left_out) *left_out = 0;
+        return false;
+    }
+    char today[16];
+    get_today_str(today, sizeof(today));
+    int used = TRIAL_PER_DAY - left + 1;
+    FILE *f = fopen(TRIAL_PATH, "w");
+    if (f) {
+        fprintf(f, "date=%s\ncnt=%d\n", today, used);
+        fclose(f);
+    }
+    if (left_out) *left_out = TRIAL_PER_DAY - used;
+    return true;
+}
+
+/* 非 Pro 时的门控：出卡消耗试吃，其他动作放行以便完整体验一张卡 */
+static bool study_trial_allow(const char *action, char *out, size_t out_sz)
+{
+    if (zb_is_pro_activated()) return true;
+    bool is_draw = (!action || !action[0] ||
+                    strcmp(action, "next") == 0 || strcmp(action, "show") == 0);
+    if (!is_draw) return true;
+    int left = 0;
+    if (study_trial_consume(&left)) return true;
+    snprintf(out, out_sz,
+             "今日 %d 次免费学习体验已用完。Pro 版 19.9 元一机一码永久解锁全套学习卡、学习账本与家长工作台学习页，请到手机工作台「激活 Pro」扫码获取，含售后与后续更新。",
+             TRIAL_PER_DAY);
+    return false;
+}
+
 static const HanziItem *find_in_bank(const char *ch)
 {
     if (!ch || !ch[0]) return NULL;
@@ -696,8 +758,7 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
     bool has_ho = study_handoff_read("hanzi", handoff, sizeof(handoff));
     if (has_ho) study_from_hub_update(handoff);
 
-    if ((!action || strcmp(action, "close") != 0) && !zb_is_pro_activated()) {
-        snprintf(out, out_sz, "当前设备为 Lite 基础版，暂未开启屏幕识字卡片功能。请用手机打开学习工作台输入 Pro 激活码即可解锁！");
+    if ((!action || strcmp(action, "close") != 0) && !study_trial_allow(action, out, out_sz)) {
         return 0;
     }
 
@@ -1098,8 +1159,7 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
         snprintf(out, out_sz, "已关闭数学卡片，回到待机时钟。");
         return 0;
     }
-    if (!zb_is_pro_activated()) {
-        snprintf(out, out_sz, "当前设备为 Lite 基础版，暂未开启屏幕数学十格阵卡片。请用手机打开学习工作台输入 Pro 激活码即可解锁！");
+    if (!study_trial_allow(action, out, out_sz)) {
         return 0;
     }
 
@@ -1585,8 +1645,7 @@ int study_poem_exec(const char *action, const char *title, const char *author,
         snprintf(out, out_sz, "已关闭古诗卡片，回到待机时钟。");
         return 0;
     }
-    if (!zb_is_pro_activated()) {
-        snprintf(out, out_sz, "当前设备为 Lite 基础版，暂未开启屏幕古诗跟背卡片。请用手机打开学习工作台输入 Pro 激活码即可解锁！");
+    if (!study_trial_allow(action, out, out_sz)) {
         return 0;
     }
 
@@ -2043,8 +2102,7 @@ static int en_find_word_pos(const char *word, const char *lv)
 int study_english_exec(const char *action, const char *word, const char *level,
                        int quiz, char *out, size_t out_sz)
 {
-    if (!zb_is_pro_activated()) {
-        snprintf(out, out_sz, "请先激活学习版（Pro）后再使用英语单词卡哦。");
+    if (!study_trial_allow(action, out, out_sz)) {
         return 0;
     }
 
