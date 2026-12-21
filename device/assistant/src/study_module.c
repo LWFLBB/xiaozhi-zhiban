@@ -478,6 +478,124 @@ static void write_card_json(const char *json_str)
     rename(CARD_TMP, CARD_PATH);
 }
 
+/* ==================== 投屏交接单（工作台/学习中心 → sair 首次工具调用） ==================== */
+#define HANDOFF_PATH "/tmp/study_handoff.json"
+static int g_study_from_hub = 0;
+static long g_study_from_hub_ts = 0;
+
+static bool json_get_string(const char *json, const char *key, char *out, size_t out_sz)
+{
+    if (!json || !key || !out || out_sz == 0) return false;
+    out[0] = '\0';
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return false;
+    p++;
+    size_t j = 0;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) {
+            p++;
+            char c = *p++;
+            if (c == 'n' || c == 'r' || c == 't') c = ' ';
+            if (c == 'u' && p[0] && p[1] && p[2] && p[3]) {
+                unsigned int cp = 0;
+                for (int k = 0; k < 4; k++) {
+                    char h = p[k];
+                    cp <<= 4;
+                    if (h >= '0' && h <= '9') cp |= (unsigned int)(h - '0');
+                    else if (h >= 'a' && h <= 'f') cp |= (unsigned int)(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') cp |= (unsigned int)(h - 'A' + 10);
+                }
+                p += 4;
+                if (cp < 0x80) { if (j + 1 < out_sz) out[j++] = (char)cp; }
+                else if (cp < 0x800) {
+                    if (j + 2 < out_sz) { out[j++] = (char)(0xC0 | (cp >> 6)); out[j++] = (char)(0x80 | (cp & 0x3F)); }
+                } else {
+                    if (j + 3 < out_sz) { out[j++] = (char)(0xE0 | (cp >> 12)); out[j++] = (char)(0x80 | ((cp >> 6) & 0x3F)); out[j++] = (char)(0x80 | (cp & 0x3F)); }
+                }
+            } else if (j + 1 < out_sz) {
+                out[j++] = c;
+            }
+        } else if (j + 1 < out_sz) {
+            out[j++] = *p++;
+        } else {
+            break;
+        }
+    }
+    out[j] = '\0';
+    return true;
+}
+
+static bool json_get_int(const char *json, const char *key, int *out)
+{
+    if (!json || !key || !out) return false;
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (!(*p == '-' || (*p >= '0' && *p <= '9'))) return false;
+    *out = atoi(p);
+    return true;
+}
+
+static bool study_handoff_read(const char *mode, char *buf, size_t sz)
+{
+    if (!buf || sz == 0) return false;
+    buf[0] = '\0';
+    struct stat st;
+    if (stat(HANDOFF_PATH, &st) != 0) return false;
+    if (time(NULL) - st.st_mtime > 90) {
+        unlink(HANDOFF_PATH);
+        return false;
+    }
+    FILE *f = fopen(HANDOFF_PATH, "r");
+    if (!f) return false;
+    size_t n = fread(buf, 1, sz - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    char h_mode[24] = {0};
+    if (!json_get_string(buf, "mode", h_mode, sizeof(h_mode))) return false;
+    return strcmp(h_mode, mode) == 0;
+}
+
+static void study_handoff_drop(void)
+{
+    unlink(HANDOFF_PATH);
+}
+
+static void study_from_hub_update(const char *handoff)
+{
+    if (!handoff || !handoff[0]) return;
+    int fh = 0;
+    json_get_int(handoff, "from_hub", &fh);
+    g_study_from_hub = fh ? 1 : 0;
+    g_study_from_hub_ts = (long)time(NULL);
+}
+
+static int study_from_hub_flag(void)
+{
+    if (g_study_from_hub && time(NULL) - g_study_from_hub_ts > 300) g_study_from_hub = 0;
+    return g_study_from_hub;
+}
+
+static void study_from_hub_clear(void)
+{
+    g_study_from_hub = 0;
+    g_study_from_hub_ts = 0;
+}
+
 int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
                      const char *words, const char *hint, int quiz,
                      char *out, size_t out_sz)
@@ -488,6 +606,10 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
     profile_load(&prof);
     long ts = (long)time(NULL);
     int mastered_cnt = csv_count(l.mastered);
+
+    char handoff[2560] = {0};
+    bool has_ho = study_handoff_read("hanzi", handoff, sizeof(handoff));
+    if (has_ho) study_from_hub_update(handoff);
 
     if ((!action || strcmp(action, "close") != 0) && !zb_is_pro_activated()) {
         snprintf(out, out_sz, "当前设备为 Lite 基础版，暂未开启屏幕识字卡片功能。请用手机打开学习工作台输入 Pro 激活码即可解锁！");
@@ -500,16 +622,41 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
         HanziItem custom_item;
         bool is_review = false;
         char rev_ch[16] = {0};
+        bool used_ho = false;
 
-        /* 0. 优先教家长在工作台里新加的自定义汉字 */
-        if (load_custom_hanzi(NULL, l.mastered, &custom_buf)) {
+        /* 0. 工作台/学习中心投屏交接：首次 next 必须显示刚选中的字 */
+        if (has_ho) {
+            char hc[16] = {0}, hp[48] = {0}, hw[128] = {0}, hh[192] = {0};
+            json_get_string(handoff, "char", hc, sizeof(hc));
+            json_get_string(handoff, "pinyin", hp, sizeof(hp));
+            json_get_string(handoff, "words", hw, sizeof(hw));
+            json_get_string(handoff, "hint", hh, sizeof(hh));
+            int hq = 0;
+            if (json_get_int(handoff, "quiz", &hq) && hq) quiz = 1;
+            study_handoff_drop();
+            has_ho = false;
+            if (hc[0]) {
+                snprintf(custom_buf.ch, sizeof(custom_buf.ch), "%s", hc);
+                snprintf(custom_buf.pinyin, sizeof(custom_buf.pinyin), "%s", hp);
+                snprintf(custom_buf.words, sizeof(custom_buf.words), "%s", hw);
+                snprintf(custom_buf.hint, sizeof(custom_buf.hint), "%s", hh);
+                custom_item.ch = custom_buf.ch;
+                custom_item.pinyin = custom_buf.pinyin;
+                custom_item.words = custom_buf.words;
+                custom_item.hint = custom_buf.hint;
+                pick = &custom_item;
+                used_ho = true;
+            }
+        }
+        /* 1. 优先教家长在工作台里新加的自定义汉字 */
+        if (!pick && load_custom_hanzi(NULL, l.mastered, &custom_buf)) {
             custom_item.ch = custom_buf.ch;
             custom_item.pinyin = custom_buf.pinyin;
             custom_item.words = custom_buf.words;
             custom_item.hint = custom_buf.hint;
             pick = &custom_item;
         }
-        /* 1. 其次复习待巩固汉字 */
+        /* 2. 其次复习待巩固汉字 */
         if (!pick && csv_first(l.review, rev_ch, sizeof(rev_ch))) {
             if (load_custom_hanzi(rev_ch, "", &custom_buf)) {
                 custom_item.ch = custom_buf.ch;
@@ -544,13 +691,14 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
         json_escape(pick->words, e_wd, sizeof(e_wd));
         json_escape(pick->hint, e_ht, sizeof(e_ht));
         snprintf(jbuf, sizeof(jbuf),
-                 "{\"mode\":\"hanzi\",\"ts\":%ld,\"char\":\"%s\",\"pinyin\":\"%s\","
+                 "{\"mode\":\"hanzi\",\"from_hub\":%d,\"ts\":%ld,\"char\":\"%s\",\"pinyin\":\"%s\","
                  "\"words\":\"%s\",\"hint\":\"%s\",\"quiz\":%d,\"stars\":%d,"
                  "\"mastered\":%d,\"total\":%d,\"streak\":%d}\n",
-                 ts, e_ch, e_py, e_wd, e_ht, quiz ? 1 : 0, l.stars,
+                 study_from_hub_flag(), ts, e_ch, e_py, e_wd, e_ht, quiz ? 1 : 0, l.stars,
                  mastered_cnt, HANZI_BANK_COUNT, l.streak);
         write_card_json(jbuf);
 
+        (void)used_ho;
         snprintf(out, out_sz,
                  "已在屏幕米字格展示%s汉字「%s」(拼音:%s, 组词:%s, 字理:%s)。"
                  "当前已掌握%d/%d字, 金星%d颗。请用生动有趣的话教%s认这个字并引导跟读或造句。",
@@ -561,6 +709,17 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
     }
 
     if (strcmp(action, "show") == 0) {
+        char ho_ch[16] = {0};
+        bool used_ho_show = false;
+        if (has_ho) {
+            json_get_string(handoff, "char", ho_ch, sizeof(ho_ch));
+            int hq = 0;
+            if (json_get_int(handoff, "quiz", &hq) && hq) quiz = 1;
+            study_handoff_drop();
+            has_ho = false;
+            used_ho_show = true;
+        }
+        if ((!ch || !ch[0]) && ho_ch[0]) ch = ho_ch;
         if (!ch || !ch[0]) {
             snprintf(out, out_sz, "missing char parameter");
             return -1;
@@ -568,7 +727,22 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
         CustomHanziBuf custom_buf;
         HanziItem custom_item;
         const HanziItem *item = NULL;
-        if (load_custom_hanzi(ch, "", &custom_buf)) {
+        if (used_ho_show && ho_ch[0] && strcmp(ho_ch, ch) == 0) {
+            char hp[48] = {0}, hw[128] = {0}, hh[192] = {0};
+            json_get_string(handoff, "pinyin", hp, sizeof(hp));
+            json_get_string(handoff, "words", hw, sizeof(hw));
+            json_get_string(handoff, "hint", hh, sizeof(hh));
+            snprintf(custom_buf.ch, sizeof(custom_buf.ch), "%s", ch);
+            snprintf(custom_buf.pinyin, sizeof(custom_buf.pinyin), "%s", hp);
+            snprintf(custom_buf.words, sizeof(custom_buf.words), "%s", hw);
+            snprintf(custom_buf.hint, sizeof(custom_buf.hint), "%s", hh);
+            custom_item.ch = custom_buf.ch;
+            custom_item.pinyin = hp[0] ? custom_buf.pinyin : "";
+            custom_item.words = hw[0] ? custom_buf.words : "";
+            custom_item.hint = hh[0] ? custom_buf.hint : "";
+            item = &custom_item;
+        }
+        if (!item && load_custom_hanzi(ch, "", &custom_buf)) {
             custom_item.ch = custom_buf.ch;
             custom_item.pinyin = custom_buf.pinyin;
             custom_item.words = custom_buf.words;
@@ -590,10 +764,10 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
         json_escape(use_wd, e_wd, sizeof(e_wd));
         json_escape(use_ht, e_ht, sizeof(e_ht));
         snprintf(jbuf, sizeof(jbuf),
-                 "{\"mode\":\"hanzi\",\"ts\":%ld,\"char\":\"%s\",\"pinyin\":\"%s\","
+                 "{\"mode\":\"hanzi\",\"from_hub\":%d,\"ts\":%ld,\"char\":\"%s\",\"pinyin\":\"%s\","
                  "\"words\":\"%s\",\"hint\":\"%s\",\"quiz\":%d,\"stars\":%d,"
                  "\"mastered\":%d,\"total\":%d,\"streak\":%d}\n",
-                 ts, e_ch, e_py, e_wd, e_ht, quiz ? 1 : 0, l.stars,
+                 study_from_hub_flag(), ts, e_ch, e_py, e_wd, e_ht, quiz ? 1 : 0, l.stars,
                  mastered_cnt, HANZI_BANK_COUNT, l.streak);
         write_card_json(jbuf);
 
@@ -664,6 +838,8 @@ int study_hanzi_exec(const char *action, const char *ch, const char *pinyin,
 
     if (strcmp(action, "close") == 0) {
         write_card_json("{\"mode\":\"none\",\"ts\":0}\n");
+        study_from_hub_clear();
+        study_handoff_drop();
         snprintf(out, out_sz, "已关闭学习卡片，回到待机时钟。");
         return 0;
     }
@@ -812,9 +988,14 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
     profile_load(&prof);
     math_cfg_load(&cfg);
     long ts = (long)time(NULL);
+    char handoff[2560] = {0};
+    bool has_ho = study_handoff_read("math", handoff, sizeof(handoff));
+    if (has_ho) study_from_hub_update(handoff);
 
     if (action && strcmp(action, "close") == 0) {
         write_card_json("{\"mode\":\"none\",\"ts\":0}\n");
+        study_from_hub_clear();
+        study_handoff_drop();
         snprintf(out, out_sz, "已关闭数学卡片，回到待机时钟。");
         return 0;
     }
@@ -825,10 +1006,28 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
 
     if (!action || !action[0] || strcmp(action, "next") == 0) {
         char use_op = 0;
-        if (op && op[0]) {
+        int card_hint = hint ? 1 : 0;
+        bool used_ho = false;
+        /* 工作台/学习中心投屏交接：首次 next 必须出刚选中的题目（含自定义题） */
+        if (has_ho) {
+            int ha = -1, hb = -1, hhint = 0;
+            char hop[8] = {0};
+            if (json_get_int(handoff, "a", &ha) && json_get_int(handoff, "b", &hb) && ha >= 0 && hb >= 0) {
+                a = ha; b = hb;
+                json_get_string(handoff, "op", hop, sizeof(hop));
+                use_op = normalize_math_op(hop, '+');
+                if (json_get_int(handoff, "hint", &hhint) && hhint) card_hint = 1;
+                used_ho = true;
+            }
+            study_handoff_drop();
+            has_ho = false;
+        }
+        if (!used_ho && op && op[0]) {
             use_op = normalize_math_op(op, '+');
         }
-        if (use_op) {
+        if (used_ho) {
+            /* 已按交接单出题 */
+        } else if (use_op) {
             /* 用户明确指定了某类运算（如“出个乘法题”），临时按该运算出题 */
             MathCfg tmp_cfg = cfg;
             snprintf(tmp_cfg.ops, sizeof(tmp_cfg.ops), "%c", use_op);
@@ -841,21 +1040,39 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
         g_math_last_op = use_op;
         int ans = math_calc_ans(a, b, use_op);
 
-        char jbuf[512];
+        char jbuf[768];
         snprintf(jbuf, sizeof(jbuf),
-                 "{\"mode\":\"math\",\"ts\":%ld,\"a\":%d,\"b\":%d,\"op\":\"%c\","
-                 "\"ans\":%d,\"hint\":0,\"stars\":%d,\"streak\":%d}\n",
-                 ts, a, b, use_op, ans, l.stars, l.streak);
+                 "{\"mode\":\"math\",\"from_hub\":%d,\"ts\":%ld,\"a\":%d,\"b\":%d,\"op\":\"%c\","
+                 "\"ans\":%d,\"hint\":%d,\"stars\":%d,\"streak\":%d}\n",
+                 study_from_hub_flag(), ts, a, b, use_op, ans, card_hint, l.stars, l.streak);
         write_card_json(jbuf);
 
-        snprintf(out, out_sz,
-                 "已在屏幕展示全新数学题：%d %s %d 等于几？（家长设定：%d以内，加减法结果严格不超过%d；下一题必须继续调用 action=\"next\"，不要自行编造题）。请用欢快的语气把这道题念给%s，引导看屏幕算一算！",
-                 a, math_op_spoken(use_op), b, cfg.max_num, cfg.max_num, prof.child_name);
-        PLOG_I("STUDY", "math next -> %d%c%d=%d", a, use_op, b, ans);
+        if (card_hint) {
+            snprintf(out, out_sz,
+                     "已在屏幕展示数学题：%d %s %d 等于几？（家长设定：%d以内）。请先结合屏幕上的图示给出解题提示，再温柔引导%s算出答案！",
+                     a, math_op_spoken(use_op), b, cfg.max_num, prof.child_name);
+        } else {
+            snprintf(out, out_sz,
+                     "已在屏幕展示全新数学题：%d %s %d 等于几？（家长设定：%d以内，加减法结果严格不超过%d；下一题必须继续调用 action=\"next\"，不要自行编造题）。请用欢快的语气把这道题念给%s，引导看屏幕算一算！",
+                     a, math_op_spoken(use_op), b, cfg.max_num, cfg.max_num, prof.child_name);
+        }
+        PLOG_I("STUDY", "math next -> %d%c%d=%d (hint=%d)", a, use_op, b, ans, card_hint);
         return 0;
     }
 
-    char use_op = normalize_math_op(op, g_math_last_op);
+    /* show/hint/correct：优先沿用交接单上的题目，避免自定义题被默认题替换 */
+    char use_op = 0;
+    if (has_ho) {
+        int ha = -1, hb = -1;
+        char hop[8] = {0};
+        json_get_string(handoff, "op", hop, sizeof(hop));
+        if (a < 0 && json_get_int(handoff, "a", &ha)) a = ha;
+        if (b < 0 && json_get_int(handoff, "b", &hb)) b = hb;
+        if (!op || !op[0]) use_op = normalize_math_op(hop, g_math_last_op);
+        study_handoff_drop();
+        has_ho = false;
+    }
+    if (!use_op) use_op = normalize_math_op(op, g_math_last_op);
     if (a < 0) a = g_math_last_a;
     if (b < 0) b = g_math_last_b;
     if (a > 999) a = 999;
@@ -879,8 +1096,7 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
         snprintf(jbuf, sizeof(jbuf),
                  "{\"mode\":\"reward\",\"ts\":%ld,\"title\":\"算对啦！\","
                  "\"sub\":\"%d %c %d = %d  真聪明 +1 颗金星\",\"stars\":%d,\"streak\":%d}\n",
-                 ts, a, disp_op, b, ans, l.stars, l.streak);
-        write_card_json(jbuf);
+                 ts, a, disp_op, b, ans, l.stars, l.streak);        write_card_json(jbuf);
 
         snprintf(out, out_sz,
                  "【请立刻大声读出结果页】算对啦！%d %s %d 等于 %d，真聪明，奖励1颗金星，现在累计%d颗金星啦！"
@@ -892,11 +1108,11 @@ int study_math_exec(const char *action, int a, int b, const char *op, int hint,
     }
 
     int show_hint = (hint != 0) || (action && strcmp(action, "hint") == 0);
-    char jbuf[512];
+    char jbuf[768];
     snprintf(jbuf, sizeof(jbuf),
-             "{\"mode\":\"math\",\"ts\":%ld,\"a\":%d,\"b\":%d,\"op\":\"%c\","
+             "{\"mode\":\"math\",\"from_hub\":%d,\"ts\":%ld,\"a\":%d,\"b\":%d,\"op\":\"%c\","
              "\"ans\":%d,\"hint\":%d,\"stars\":%d,\"streak\":%d}\n",
-             ts, a, b, use_op, ans, show_hint ? 1 : 0, l.stars, l.streak);
+             study_from_hub_flag(), ts, a, b, use_op, ans, show_hint ? 1 : 0, l.stars, l.streak);
     write_card_json(jbuf);
 
     if (use_op == '+' && a > 0 && a < 10 && a + b > 10 && b <= 10 && show_hint) {
@@ -1183,8 +1399,14 @@ int study_poem_exec(const char *action, const char *title, const char *author,
     profile_load(&prof);
     long ts = (long)time(NULL);
 
+    char handoff[2560] = {0};
+    bool has_ho = study_handoff_read("poem", handoff, sizeof(handoff));
+    if (has_ho) study_from_hub_update(handoff);
+
     if (action && strcmp(action, "close") == 0) {
         write_card_json("{\"mode\":\"none\",\"ts\":0}\n");
+        study_from_hub_clear();
+        study_handoff_drop();
         snprintf(out, out_sz, "已关闭古诗卡片，回到待机时钟。");
         return 0;
     }
@@ -1198,6 +1420,28 @@ int study_poem_exec(const char *action, const char *title, const char *author,
     const PoemItem *item = NULL;
     char grade_filter[16];
     poem_cfg_load(grade_filter, sizeof(grade_filter));
+
+    /* 工作台/学习中心投屏交接：首次调用必须展示刚选中的那一首诗 */
+    char ho_title[64] = {0}, ho_author[64] = {0}, ho_lines[704] = {0}, ho_meaning[256] = {0};
+    int ho_reveal = -1, ho_hl = -1;
+    bool used_ho = false;
+    if (has_ho) {
+        json_get_string(handoff, "title", ho_title, sizeof(ho_title));
+        json_get_string(handoff, "author", ho_author, sizeof(ho_author));
+        json_get_string(handoff, "lines", ho_lines, sizeof(ho_lines));
+        json_get_string(handoff, "meaning", ho_meaning, sizeof(ho_meaning));
+        json_get_int(handoff, "reveal", &ho_reveal);
+        json_get_int(handoff, "hl", &ho_hl);
+        study_handoff_drop();
+        has_ho = false;
+        if (ho_title[0]) {
+            title = ho_title;
+            if (ho_author[0]) author = ho_author;
+            if (ho_lines[0]) lines = ho_lines;
+            if (ho_meaning[0]) meaning = ho_meaning;
+            used_ho = true;
+        }
+    }
 
     if (title && title[0] && load_custom_poem(title, &cpbuf)) {
         cpitem.title = cpbuf.title; cpitem.author = cpbuf.author;
@@ -1266,20 +1510,24 @@ int study_poem_exec(const char *action, const char *title, const char *author,
     }
     if (line_cnt > 8) line_cnt = 8;
 
+    if (used_ho && (!action || strcmp(action, "master") != 0)) {
+        if (ho_reveal >= 0) reveal = ho_reveal;
+        if (ho_hl >= 1) highlight = ho_hl;
+    }
     int is_quiz = (action && strcmp(action, "quiz") == 0) || (reveal >= 0 && reveal < line_cnt);
     int use_reveal = is_quiz ? (reveal >= 0 ? reveal : 1) : line_cnt;
     int use_hl = (highlight >= 1 && highlight <= line_cnt) ? highlight : (is_quiz ? (use_reveal < line_cnt ? use_reveal + 1 : line_cnt) : 1);
 
-    char jbuf[1536];
-    char e_t[64], e_a[64], e_l[560], e_m[256];
+    char jbuf[2048];
+    char e_t[64], e_a[64], e_l[704], e_m[256];
     json_escape(use_title, e_t, sizeof(e_t));
     json_escape(use_author, e_a, sizeof(e_a));
     json_escape(use_lines, e_l, sizeof(e_l));
     json_escape(use_mean, e_m, sizeof(e_m));
     snprintf(jbuf, sizeof(jbuf),
-             "{\"mode\":\"poem\",\"ts\":%ld,\"title\":\"%s\",\"author\":\"%s\","
+             "{\"mode\":\"poem\",\"from_hub\":%d,\"ts\":%ld,\"title\":\"%s\",\"author\":\"%s\","
              "\"lines\":\"%s\",\"meaning\":\"%s\",\"hl\":%d,\"reveal\":%d,\"stars\":%d,\"streak\":%d}\n",
-             ts, e_t, e_a, e_l, e_m, use_hl, use_reveal, l.stars, l.streak);
+             study_from_hub_flag(), ts, e_t, e_a, e_l, e_m, use_hl, use_reveal, l.stars, l.streak);
     write_card_json(jbuf);
 
     if (is_quiz) {
@@ -1499,6 +1747,38 @@ static int en_scan_file(const char *path, size_t max_bytes, int is_custom,
 
 static int g_en_voice_idx = 0;
 
+static void en_count_filtered(const char *lv, int *out_total)
+{
+    int total = 0;
+    EnWordBuf tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    en_scan_file(EN_CUSTOM_PATH, EN_CUSTOM_CAP, 1, lv, NULL, -1, &tmp, &total);
+    en_scan_file(EN_BUILTIN_PATH, EN_BUILTIN_CAP, 0, lv, NULL, -1, &tmp, &total);
+    if (out_total) *out_total = total;
+}
+
+static int en_find_word_pos(const char *word, const char *lv)
+{
+    if (!word || !word[0]) return -1;
+    int custom_total = 0, builtin_total = 0;
+    EnWordBuf d;
+    memset(&d, 0, sizeof(d));
+    en_scan_file(EN_CUSTOM_PATH, EN_CUSTOM_CAP, 1, lv, NULL, -1, &d, &custom_total);
+    en_scan_file(EN_BUILTIN_PATH, EN_BUILTIN_CAP, 0, lv, NULL, -1, &d, &builtin_total);
+    for (int i = 0; i < custom_total + builtin_total; i++) {
+        EnWordBuf cur;
+        memset(&cur, 0, sizeof(cur));
+        int io = 0;
+        if (i < custom_total) {
+            en_scan_file(EN_CUSTOM_PATH, EN_CUSTOM_CAP, 1, lv, NULL, i, &cur, &io);
+        } else {
+            en_scan_file(EN_BUILTIN_PATH, EN_BUILTIN_CAP, 0, lv, NULL, i - custom_total, &cur, &io);
+        }
+        if (strcasecmp(cur.word, word) == 0) return i;
+    }
+    return -1;
+}
+
 int study_english_exec(const char *action, const char *word, const char *level,
                        int quiz, char *out, size_t out_sz)
 {
@@ -1513,10 +1793,16 @@ int study_english_exec(const char *action, const char *word, const char *level,
     ledger_load(&l);
     long ts = (long)time(NULL);
 
+    char handoff[2560] = {0};
+    bool has_ho = study_handoff_read("english", handoff, sizeof(handoff));
+    if (has_ho) study_from_hub_update(handoff);
+
     if (action && strcmp(action, "close") == 0) {
         char jbuf[128];
         snprintf(jbuf, sizeof(jbuf), "{\"mode\":\"none\",\"ts\":%ld}\n", ts);
         write_card_json(jbuf);
+        study_from_hub_clear();
+        study_handoff_drop();
         snprintf(out, out_sz, "已关闭英语单词卡，回到桌面时钟。");
         return 0;
     }
@@ -1524,6 +1810,7 @@ int study_english_exec(const char *action, const char *word, const char *level,
     if (action && strcmp(action, "level") == 0) {
         en_save_cfg(level);
         g_en_voice_idx = 0;
+        study_handoff_drop();
         char cur_lv[16];
         en_load_cfg(cur_lv, sizeof(cur_lv));
         snprintf(out, out_sz, "已将英语单词分级切换为 %s，接下来喊“下一个单词”就会从这一级出题。", cur_lv);
@@ -1546,6 +1833,24 @@ int study_english_exec(const char *action, const char *word, const char *level,
     int total = 0;
     int got = 0;
 
+    /* 解析投屏交接单里的目标单词 */
+    char ho_word[48] = {0}, ho_split[72] = {0}, ho_ipa[64] = {0}, ho_cn[48] = {0};
+    char ho_en_ex[128] = {0}, ho_cn_ex[128] = {0}, ho_level[24] = {0}, ho_topic[48] = {0};
+    int ho_quiz = 0, ho_idx = 0, ho_total = 0;
+    if (has_ho) {
+        json_get_string(handoff, "word", ho_word, sizeof(ho_word));
+        json_get_string(handoff, "split", ho_split, sizeof(ho_split));
+        json_get_string(handoff, "ipa", ho_ipa, sizeof(ho_ipa));
+        json_get_string(handoff, "cn", ho_cn, sizeof(ho_cn));
+        json_get_string(handoff, "en_ex", ho_en_ex, sizeof(ho_en_ex));
+        json_get_string(handoff, "cn_ex", ho_cn_ex, sizeof(ho_cn_ex));
+        json_get_string(handoff, "level", ho_level, sizeof(ho_level));
+        json_get_string(handoff, "topic", ho_topic, sizeof(ho_topic));
+        json_get_int(handoff, "quiz", &ho_quiz);
+        json_get_int(handoff, "idx", &ho_idx);
+        json_get_int(handoff, "total", &ho_total);
+    }
+
     if (action && strcmp(action, "status") == 0) {
         en_scan_file(EN_CUSTOM_PATH, EN_CUSTOM_CAP, 1, active_lv, NULL, -1, &picked, &total);
         en_scan_file(EN_BUILTIN_PATH, EN_BUILTIN_CAP, 0, active_lv, NULL, -1, &picked, &total);
@@ -1555,6 +1860,11 @@ int study_english_exec(const char *action, const char *word, const char *level,
     }
 
     if (action && strcmp(action, "master") == 0) {
+        if (has_ho) {
+            if ((!word || !word[0]) && ho_word[0]) word = ho_word;
+            study_handoff_drop();
+            has_ho = false;
+        }
         l.stars++;
         ledger_touch_checkin(&l);
         ledger_save(&l);
@@ -1575,22 +1885,57 @@ int study_english_exec(const char *action, const char *word, const char *level,
         return 0;
     }
 
-    /* 先尝试按用户指定的单词精确查找 */
+    /* 先消费投屏交接单：工作台/学习中心选中的单词必须原样展示 */
+    int idx_show = 0;
+    if (has_ho) {
+        if (ho_word[0]) {
+            int pos = en_find_word_pos(ho_word, active_lv);
+            if (pos < 0) pos = en_find_word_pos(ho_word, "all");
+            if (pos >= 0) g_en_voice_idx = (pos + 1);
+            en_safe_copy(picked.word, sizeof(picked.word), ho_word);
+            en_safe_copy(picked.split, sizeof(picked.split), ho_split[0] ? ho_split : ho_word);
+            en_safe_copy(picked.ipa, sizeof(picked.ipa), ho_ipa);
+            en_safe_copy(picked.cn, sizeof(picked.cn), ho_cn);
+            en_safe_copy(picked.en_ex, sizeof(picked.en_ex), ho_en_ex);
+            en_safe_copy(picked.cn_ex, sizeof(picked.cn_ex), ho_cn_ex);
+            en_safe_copy(picked.level, sizeof(picked.level), ho_level[0] ? ho_level : "L2");
+            en_safe_copy(picked.topic, sizeof(picked.topic), ho_topic[0] ? ho_topic : "核心词");
+            if (ho_quiz) quiz = 1;
+            if (ho_idx > 0) idx_show = ho_idx;
+            else if (pos >= 0) idx_show = pos + 1;
+            total = ho_total;
+            if (total <= 0) en_count_filtered(active_lv, &total);
+            got = 1;
+        }
+        study_handoff_drop();
+        has_ho = false;
+    }
+
+    /* 再尝试按用户指定的单词精确查找 */
     int word_not_found = 0;
-    if (word && word[0]) {
+    if (!got && word && word[0]) {
         got = en_scan_file(EN_CUSTOM_PATH, EN_CUSTOM_CAP, 1, "all", word, -1, &picked, &total);
         if (!got) got = en_scan_file(EN_BUILTIN_PATH, EN_BUILTIN_CAP, 0, "all", word, -1, &picked, &total);
         if (!got) word_not_found = 1;
     }
 
-    int idx_show = 0;
-    if (got) {
-        /* 精确命中时上面的扫描只找单词、不计数，这里单独统计该单词所属分级的总量，
-         * 避免卡片一直显示"第0/0个"这种误导性的进度信息 */
-        total = 0;
-        EnWordBuf tmp_cnt;
-        en_scan_file(EN_CUSTOM_PATH, EN_CUSTOM_CAP, 1, picked.level, NULL, -1, &tmp_cnt, &total);
-        en_scan_file(EN_BUILTIN_PATH, EN_BUILTIN_CAP, 0, picked.level, NULL, -1, &tmp_cnt, &total);
+    if (got && idx_show == 0 && picked.word[0]) {
+        /* 指定单词命中时同样回填它在所属分级中的序号，避免卡片没有 x/N 进度 */
+        const char *lv_show = picked.level;
+        if (picked.is_custom && strcmp(picked.level, "自定") == 0) lv_show = "custom";
+        int pos = en_find_word_pos(picked.word, lv_show);
+        if (pos < 0 && strcmp(lv_show, "custom") != 0) pos = en_find_word_pos(picked.word, "all");
+        int cnt = 0;
+        en_count_filtered(lv_show, &cnt);
+        if (cnt <= 0) {
+            cnt = 0;
+            EnWordBuf tmp_cnt;
+            memset(&tmp_cnt, 0, sizeof(tmp_cnt));
+            en_scan_file(EN_CUSTOM_PATH, EN_CUSTOM_CAP, 1, lv_show, NULL, -1, &tmp_cnt, &cnt);
+            en_scan_file(EN_BUILTIN_PATH, EN_BUILTIN_CAP, 0, lv_show, NULL, -1, &tmp_cnt, &cnt);
+        }
+        if (total <= 0) total = cnt;
+        if (pos >= 0) idx_show = pos + 1;
     }
     if (!got) {
         en_scan_file(EN_CUSTOM_PATH, EN_CUSTOM_CAP, 1, active_lv, NULL, -1, &picked, &total);
@@ -1633,13 +1978,13 @@ int study_english_exec(const char *action, const char *word, const char *level,
     json_escape(picked.level, elv, sizeof(elv));
     json_escape(picked.topic, etp, sizeof(etp));
 
-    char jbuf[1024];
+    char jbuf[1280];
     snprintf(jbuf, sizeof(jbuf),
-             "{\"mode\":\"english\",\"ts\":%ld,\"word\":\"%s\",\"split\":\"%s\","
+             "{\"mode\":\"english\",\"from_hub\":%d,\"ts\":%ld,\"word\":\"%s\",\"split\":\"%s\","
              "\"ipa\":\"%s\",\"cn\":\"%s\",\"en_ex\":\"%s\",\"cn_ex\":\"%s\","
              "\"level\":\"%s\",\"topic\":\"%s\",\"quiz\":%d,\"idx\":%d,\"total\":%d,"
              "\"stars\":%d,\"streak\":%d}\n",
-             ts, ew, esp, eipa, ecn, eex, ecex, elv, etp, is_quiz ? 1 : 0,
+             study_from_hub_flag(), ts, ew, esp, eipa, ecn, eex, ecex, elv, etp, is_quiz ? 1 : 0,
              idx_show, total, l.stars, l.streak);
     write_card_json(jbuf);
 

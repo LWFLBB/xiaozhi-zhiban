@@ -2730,6 +2730,24 @@ static int handle_study_preview(int client_fd, const char *body, int body_len) {
     fclose(f);
     rename("/tmp/study_card.json.tmp", "/tmp/study_card.json");
 
+    /* 保存投屏交接单：sair 首次处理对应学习工具时优先消费本次选中的目标，
+     * 避免音频/数学题被语音侧的默认轮换覆盖；关闭卡片时清除。 */
+    {
+        char h_mode[24] = {0};
+        parse_json_str(body, "mode", h_mode, sizeof(h_mode));
+        if (strcmp(h_mode, "none") == 0) {
+            unlink("/tmp/study_handoff.json");
+        } else if (h_mode[0]) {
+            FILE *hf = fopen("/tmp/study_handoff.json.tmp", "wb");
+            if (hf) {
+                fwrite(body, 1, body_len, hf);
+                fflush(hf);
+                fclose(hf);
+                rename("/tmp/study_handoff.json.tmp", "/tmp/study_handoff.json");
+            }
+        }
+    }
+
     /* 若工作台传了 prompt，同步写入并唤醒小智主动进入互动教学 */
     const char *pp = strstr(body, "\"prompt\"");
     if (pp) {
