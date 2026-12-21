@@ -1245,15 +1245,59 @@ static const PoemItem g_poem_bank[] = {
 #define POEM_BANK_COUNT ((int)(sizeof(g_poem_bank) / sizeof(g_poem_bank[0])))
 static int g_poem_cursor = 0;
 
+/* 去掉空格与书名号/引号等装饰，得到纯净诗名 */
+static void poem_norm_title(const char *in, char *out, size_t out_sz)
+{
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    if (!in) return;
+    size_t j = 0;
+    const unsigned char *p = (const unsigned char *)in;
+    while (*p && j + 1 < out_sz) {
+        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',' || *p == '，') { p++; continue; }
+        if (p[0] == 0xE3 && (p[1] == 0x80) &&
+            (p[2] == 0x8A || p[2] == 0x8B || p[2] == 0x88 || p[2] == 0x89 ||
+             p[2] == 0x8C || p[2] == 0x8D || p[2] == 0x8E || p[2] == 0x8F)) {
+            p += 3;
+            continue;
+        }
+        if (p[0] == 0xE2 && p[1] == 0x80 &&
+            (p[2] == 0x9C || p[2] == 0x9D || p[2] == 0x98 || p[2] == 0x99)) {
+            p += 3;
+            continue;
+        }
+        if ((p[0] == 0xC2 && p[1] == 0xB7) || *p == '"' || *p == '\'') { p += (p[0] == 0xC2) ? 2 : 1; continue; }
+        out[j++] = (char)*p++;
+    }
+    out[j] = '\0';
+}
+
+/* 返回匹配分数：精确 > 输入包含的最长诗名 > 最短的包含输入的诗名；0 表示不匹配 */
+static int poem_title_score(const char *target, const char *candidate)
+{
+    char nt[128], nc[128];
+    poem_norm_title(target, nt, sizeof(nt));
+    poem_norm_title(candidate, nc, sizeof(nc));
+    if (!nt[0] || !nc[0]) return 0;
+    if (strcmp(nt, nc) == 0) return 10000 + (int)strlen(nc);
+    if (strstr(nt, nc)) return 5000 + (int)strlen(nc);
+    if (strstr(nc, nt)) return 2000 + (int)strlen(nt) - (int)strlen(nc);
+    return 0;
+}
+
 static const PoemItem *find_poem_in_bank(const char *title)
 {
     if (!title || !title[0]) return NULL;
+    const PoemItem *best = NULL;
+    int best_score = 0;
     for (int i = 0; i < POEM_BANK_COUNT; i++) {
-        if (strstr(title, g_poem_bank[i].title) || strstr(g_poem_bank[i].title, title)) {
-            return &g_poem_bank[i];
+        int sc = poem_title_score(title, g_poem_bank[i].title);
+        if (sc > best_score) {
+            best_score = sc;
+            best = &g_poem_bank[i];
         }
     }
-    return NULL;
+    return best;
 }
 
 typedef struct {
@@ -1309,20 +1353,27 @@ static bool find_poem_in_ext_bank(const char *target_title, CustomPoemBuf *out)
     FILE *f = fopen("/mnt/udisk/poem_bank.txt", "r");
     if (!f) return false;
     char line[1024];
+    bool found = false;
+    int best_score = 0;
+    CustomPoemBuf best;
+    memset(&best, 0, sizeof(best));
     while (fgets(line, sizeof(line), f)) {
         char *nl = strpbrk(line, "\r\n");
         if (nl) *nl = '\0';
         if (line[0] == '\0' || line[0] == '#') continue;
         CustomPoemBuf tmp;
         if (!parse_ext_bank_line(line, "all", &tmp)) continue;
-        if (strstr(tmp.title, target_title) || strstr(target_title, tmp.title)) {
-            *out = tmp;
-            fclose(f);
-            return true;
+        int sc = poem_title_score(target_title, tmp.title);
+        if (sc > best_score) {
+            best_score = sc;
+            best = tmp;
+            found = true;
+            if (sc >= 10000) break;
         }
     }
     fclose(f);
-    return false;
+    if (found) *out = best;
+    return found;
 }
 
 static int count_ext_poems(const char *grade_filter)
@@ -1407,21 +1458,29 @@ static bool load_custom_poem(const char *target_title, CustomPoemBuf *out)
     FILE *f = fopen("/mnt/udisk/custom_poems.txt", "r");
     if (!f) return false;
     char line[512];
+    bool want = (target_title && target_title[0]);
+    bool found = false;
+    int best_score = 0;
+    CustomPoemBuf best;
+    memset(&best, 0, sizeof(best));
     while (fgets(line, sizeof(line), f)) {
         char *nl = strpbrk(line, "\r\n");
         if (nl) *nl = '\0';
         if (line[0] == '\0' || line[0] == '#') continue;
         CustomPoemBuf tmp;
         if (!parse_custom_poem_line(line, &tmp)) continue;
-        if (target_title && target_title[0]) {
-            if (!strstr(tmp.title, target_title) && !strstr(target_title, tmp.title)) continue;
+        if (!want) { best = tmp; found = true; break; }
+        int sc = poem_title_score(target_title, tmp.title);
+        if (sc > best_score) {
+            best_score = sc;
+            best = tmp;
+            found = true;
+            if (sc >= 10000) break;
         }
-        *out = tmp;
-        fclose(f);
-        return true;
     }
     fclose(f);
-    return false;
+    if (found) *out = best;
+    return found;
 }
 
 /* 统计家长自定义古诗库条数，并支持按索引加载 */
@@ -1520,17 +1579,32 @@ int study_poem_exec(const char *action, const char *title, const char *author,
         }
     }
 
-    if (title && title[0] && load_custom_poem(title, &cpbuf)) {
-        cpitem.title = cpbuf.title; cpitem.author = cpbuf.author;
-        cpitem.lines = cpbuf.lines; cpitem.meaning = cpbuf.meaning;
-        item = &cpitem;
+    if (title && title[0]) {
+        const PoemItem *builtin_pick = find_poem_in_bank(title);
+        int best_sc = 0, best_kind = 0;
+        CustomPoemBuf best_cp;
+        memset(&best_cp, 0, sizeof(best_cp));
+        if (load_custom_poem(title, &cpbuf)) {
+            int sc = poem_title_score(title, cpbuf.title);
+            if (sc > best_sc) { best_sc = sc; best_kind = 1; best_cp = cpbuf; }
+        }
+        if (find_poem_in_ext_bank(title, &cpbuf)) {
+            int sc = poem_title_score(title, cpbuf.title);
+            if (sc > best_sc) { best_sc = sc; best_kind = 2; best_cp = cpbuf; }
+        }
+        if (builtin_pick) {
+            int sc = poem_title_score(title, builtin_pick->title);
+            if (sc > best_sc) { best_sc = sc; best_kind = 3; }
+        }
+        if (best_kind == 1 || best_kind == 2) {
+            cpbuf = best_cp;
+            cpitem.title = cpbuf.title; cpitem.author = cpbuf.author;
+            cpitem.lines = cpbuf.lines; cpitem.meaning = cpbuf.meaning;
+            item = &cpitem;
+        } else if (best_kind == 3) {
+            item = builtin_pick;
+        }
     }
-    if (!item && title && title[0] && find_poem_in_ext_bank(title, &cpbuf)) {
-        cpitem.title = cpbuf.title; cpitem.author = cpbuf.author;
-        cpitem.lines = cpbuf.lines; cpitem.meaning = cpbuf.meaning;
-        item = &cpitem;
-    }
-    if (!item) item = find_poem_in_bank(title);
     if (!item && (!action || strcmp(action, "next") == 0 || !title || !title[0])) {
         int custom_cnt = count_custom_poems();
         int ext_cnt = count_ext_poems(grade_filter);
