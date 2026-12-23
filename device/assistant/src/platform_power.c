@@ -2436,16 +2436,19 @@ int platform_music_play_local_prev(char *out_name, size_t out_sz)
 typedef int (*sp_void_fn)(void);
 typedef int (*sp_str_fn)(const char *);
 typedef int (*sp_int_fn)(int);
+typedef int (*sp_buf_fn)(void *);
 
 static void *s_sp_lib = NULL;
 static sp_str_fn s_sp_set_file = NULL;
 static sp_void_fn s_sp_open = NULL, s_sp_play = NULL, s_sp_stop = NULL, s_sp_close = NULL;
 static sp_int_fn s_sp_vol = NULL;
 static sp_int_fn s_sp_mode = NULL;
+static sp_buf_fn s_sp_get_status = NULL;
 
 static volatile int g_radio_playing = 0;
 static volatile int g_radio_stop_req = 0;
 static volatile uint32_t g_radio_gen = 0;
+static volatile uint32_t g_radio_seq = 0;
 static pthread_mutex_t g_radio_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char g_radio_url[512] = {0};
 static char g_radio_name[96] = {0};
@@ -2467,6 +2470,7 @@ static int radio_api_resolve(void)
     s_sp_close = (sp_void_fn)dlsym(s_sp_lib, "splayer_close");
     s_sp_vol = (sp_int_fn)dlsym(s_sp_lib, "splayer_set_volume");
     s_sp_mode = (sp_int_fn)dlsym(s_sp_lib, "splayer_set_mode");
+    s_sp_get_status = (sp_buf_fn)dlsym(s_sp_lib, "splayer_get_status");
     if (!s_sp_open || !s_sp_set_file || !s_sp_play || !s_sp_stop || !s_sp_close)
     {
         PLOG_W("RADIO", "smart_player API 符号缺失");
@@ -2493,19 +2497,20 @@ static void radio_json_escape(const char *src, char *dst, size_t dst_sz)
     dst[j] = '\0';
 }
 
-static void radio_write_status(const char *state, int playing)
+static void radio_write_status(const char *state, int playing, uint32_t seq)
 {
     char esc[1024];
     radio_json_escape(g_radio_url, esc, sizeof(esc));
     FILE *f = fopen("/tmp/radio_status.json.tmp", "w");
     if (!f) return;
-    fprintf(f, "{\"playing\":%s,\"state\":\"%s\",\"url\":\"%s\"}\n",
-            playing ? "true" : "false", state ? state : "stopped", esc);
+    fprintf(f, "{\"playing\":%s,\"state\":\"%s\",\"url\":\"%s\",\"seq\":%u}\n",
+            playing ? "true" : "false", state ? state : "stopped", esc,
+            (unsigned int)seq);
     fclose(f);
     rename("/tmp/radio_status.json.tmp", "/tmp/radio_status.json");
 }
 
-void platform_radio_stop(void)
+static void radio_do_stop(uint32_t seq)
 {
     g_radio_stop_req = 1;
     g_radio_playing = 0;
@@ -2513,8 +2518,19 @@ void platform_radio_stop(void)
     /* 串行等待正在收尾的拉流线程退出（thread 全程持有 g_radio_mutex），
      * 避免旧线程稍后 splayer_stop/close 误杀新起的电台 */
     pthread_mutex_lock(&g_radio_mutex);
+    g_radio_seq = seq;
     pthread_mutex_unlock(&g_radio_mutex);
-    radio_write_status("stopped", 0);
+    radio_write_status("stopped", 0, seq);
+}
+
+void platform_radio_stop(void)
+{
+    radio_do_stop(0);
+}
+
+void platform_radio_stop_with_seq(unsigned int seq)
+{
+    radio_do_stop((uint32_t)seq);
 }
 
 int platform_radio_is_playing(void)
@@ -2522,86 +2538,204 @@ int platform_radio_is_playing(void)
     return g_radio_playing;
 }
 
+static int radio_should_abort(uint32_t gen)
+{
+    return g_radio_stop_req || gen != g_radio_gen;
+}
+
+/* 可被停止请求打断的睡眠（thread 持锁期间也能在 50ms 内响应停止） */
+static void radio_sleep(uint32_t gen, int ms)
+{
+    int waited = 0;
+    while (waited < ms)
+    {
+        if (radio_should_abort(gen)) break;
+        usleep(50 * 1000);
+        waited += 50;
+    }
+}
+
+/* 电台拉流主线程：全程持 g_radio_mutex 串行化所有 smart_player 调用。
+ * 起播前最多重试 2 次，15s 未真正 playing 视为失败；起播后持续查询
+ * smart_player 状态（0=switching 1=file setted 2=playing 3=paused
+ * 4=buffering 5=stoped 6=error），断流后自动重开播放器续流。 */
 static void *radio_stream_thread(void *arg)
 {
     uint32_t gen = (uint32_t)(uintptr_t)arg;
     char url[512];
-    /* 全程持有 g_radio_mutex：所有 smart_player 调用串行，切台/停止时由
-     * platform_radio_stop 等待旧线程收尾后再启动新流 */
-    pthread_mutex_lock(&g_radio_mutex);
-    snprintf(url, sizeof(url), "%s", g_radio_url);
-    if (gen != g_radio_gen || g_radio_stop_req) {
-        pthread_mutex_unlock(&g_radio_mutex);
-        return NULL;
-    }
-
-    if (radio_api_resolve() != 0) {
-        g_radio_playing = 0;
-        pthread_mutex_unlock(&g_radio_mutex);
-        radio_write_status("error", 0);
-        return NULL;
-    }
     char live_url[560];
-    snprintf(live_url, sizeof(live_url), "live://%s", url);
-    PLOG_I("RADIO", "开始拉流: %s", live_url);
-
-    int rc = s_sp_open();
-    if (rc < 0) {
-        PLOG_W("RADIO", "splayer_open 失败 rc=%d", rc);
-        g_radio_playing = 0;
-        pthread_mutex_unlock(&g_radio_mutex);
-        radio_write_status("error", 0);
-        return NULL;
-    }
-    /* 关键：smart_player 必须先切到 mode 2(sair)。不切模式时 set_file/play
-     * 返回成功但不出声；mode 1(mnavi) 需要台单，单 URL 电台必须走 sair 模式 */
-    if (s_sp_mode)
+    pthread_mutex_lock(&g_radio_mutex);
+    if (gen != g_radio_gen || g_radio_stop_req)
     {
-        int mrc = s_sp_mode(2);
-        PLOG_I("RADIO", "splayer_set_mode(2) rc=%d", mrc);
-        usleep(80 * 1000);
-    }
-    rc = s_sp_set_file(live_url);
-    if (rc < 0) {
-        PLOG_W("RADIO", "splayer_set_file 失败 rc=%d url=%s", rc, live_url);
-        s_sp_close();
-        g_radio_playing = 0;
         pthread_mutex_unlock(&g_radio_mutex);
-        radio_write_status("error", 0);
         return NULL;
     }
-    rc = s_sp_play();
-    if (rc < 0) {
-        PLOG_W("RADIO", "splayer_play 失败 rc=%d", rc);
+    snprintf(url, sizeof(url), "%s", g_radio_url);
+    uint32_t seq = g_radio_seq;
+    snprintf(live_url, sizeof(live_url), "live://%s", url);
+    if (radio_api_resolve() != 0)
+    {
+        g_radio_playing = 0;
+        pthread_mutex_unlock(&g_radio_mutex);
+        radio_write_status("error", 0, seq);
+        return NULL;
+    }
+    PLOG_I("RADIO", "开始拉流: %s (seq=%u)", live_url, (unsigned int)seq);
+
+    int fails = 0;
+    int session = 0;
+    int ever_played = 0;
+
+    while (!radio_should_abort(gen))
+    {
+        session++;
+        int rc = s_sp_open();
+        if (rc < 0)
+        {
+            PLOG_W("RADIO", "splayer_open 失败 rc=%d", rc);
+            goto session_retry;
+        }
+        /* 关键：smart_player 必须先切到 mode 2(sair)。不切模式时 set_file/play
+         * 返回成功但不出声；mode 1(mnavi) 需要台单，单 URL 电台必须走 sair 模式 */
+        if (s_sp_mode)
+        {
+            int mrc = s_sp_mode(2);
+            if (session == 1)
+                PLOG_I("RADIO", "splayer_set_mode(2) rc=%d", mrc);
+            radio_sleep(gen, 80);
+            if (radio_should_abort(gen)) goto session_cleanup;
+        }
+        rc = s_sp_set_file(live_url);
+        if (rc < 0)
+        {
+            PLOG_W("RADIO", "splayer_set_file 失败 rc=%d url=%s", rc, live_url);
+            goto session_retry;
+        }
+        rc = s_sp_play();
+        if (rc < 0)
+        {
+            PLOG_W("RADIO", "splayer_play 失败 rc=%d", rc);
+            goto session_retry;
+        }
+
+        int seen_playing = 0;
+        int last_code = -1;
+        int last_c2 = -1;
+        int ticks = 0;
+        while (!radio_should_abort(gen))
+        {
+            int code = -1;
+            int c2 = -1;
+            if (s_sp_get_status)
+            {
+                uint32_t raw[28];
+                memset(raw, 0, sizeof(raw));
+                int grc = s_sp_get_status(raw);
+                if (grc >= 0)
+                {
+                    code = (int)raw[1];
+                    c2 = (int)raw[2];
+                    if (code != last_code || c2 != last_c2 || ticks < 2)
+                    {
+                        PLOG_I("RADIO", "status rc=%d code=%d c2=%d raw=%u,%u,%u,%u",
+                               grc, code, c2, (unsigned)raw[0], (unsigned)raw[1],
+                               (unsigned)raw[2], (unsigned)raw[3]);
+                        last_code = code;
+                        last_c2 = c2;
+                    }
+                }
+            }
+
+            if (!seen_playing)
+            {
+                if (code == 2)
+                {
+                    seen_playing = 1;
+                    ever_played = 1;
+                    fails = 0;
+                    g_radio_playing = 1;
+                    radio_write_status("playing", 1, seq);
+                    PLOG_I("RADIO", "电台起播: %s (seq=%u, %dms)", live_url,
+                           (unsigned int)seq, ticks * 300);
+                }
+                else if (code == 5 || code == 6)
+                {
+                    PLOG_W("RADIO", "起播前状态异常 code=%d，重试", code);
+                    break;
+                }
+                else if (!s_sp_get_status)
+                {
+                    /* 旧版本无 get_status 时退回乐观起播 */
+                    seen_playing = 1;
+                    ever_played = 1;
+                    fails = 0;
+                    g_radio_playing = 1;
+                    radio_write_status("playing", 1, seq);
+                }
+            }
+            else
+            {
+                if (code == 5 || code == 6)
+                {
+                    PLOG_W("RADIO", "播放中断 code=%d，准备重连", code);
+                    break;
+                }
+            }
+            ticks++;
+            if (!seen_playing && ticks * 300 >= 15000)
+            {
+                PLOG_W("RADIO", "起播超时 15s，重试");
+                break;
+            }
+            radio_sleep(gen, 300);
+        }
+
+        if (radio_should_abort(gen)) goto session_cleanup;
+
+        /* 会话异常结束：先报连接中，再停掉当前播放器重开 */
+        g_radio_playing = 0;
+        radio_write_status("buffering", 0, seq);
         s_sp_stop();
         s_sp_close();
-        g_radio_playing = 0;
-        pthread_mutex_unlock(&g_radio_mutex);
-        radio_write_status("error", 0);
-        return NULL;
-    }
-    if (gen == g_radio_gen && !g_radio_stop_req)
-    {
-        g_radio_playing = 1;
-        radio_write_status("playing", 1);
-        PLOG_I("RADIO", "电台起播: %s", live_url);
+        if (!seen_playing)
+            fails++;
+        PLOG_W("RADIO", "会话结束 session=%d seen_playing=%d fails=%d", session,
+               seen_playing, fails);
+        if (fails >= (ever_played ? 4 : 2))
+            goto final_error;
+        radio_sleep(gen, 1000);
+        continue;
+
+session_retry:
+        s_sp_stop();
+        s_sp_close();
+        fails++;
+        PLOG_W("RADIO", "起播失败 fails=%d", fails);
+        if (fails >= (ever_played ? 4 : 2))
+            goto final_error;
+        radio_sleep(gen, 1200);
+        continue;
+
+session_cleanup:
+        s_sp_stop();
+        s_sp_close();
+        break;
     }
 
-    while (!g_radio_stop_req && gen == g_radio_gen)
-        usleep(80 * 1000);
-
-    s_sp_stop();
-    s_sp_close();
-    int current = (gen == g_radio_gen);
     g_radio_playing = 0;
     pthread_mutex_unlock(&g_radio_mutex);
-    if (current)
-        radio_write_status("stopped", 0);
     PLOG_I("RADIO", "电台停止: %s", url);
+    return NULL;
+
+final_error:
+    g_radio_playing = 0;
+    PLOG_W("RADIO", "电台起播失败，上报 error: %s", live_url);
+    pthread_mutex_unlock(&g_radio_mutex);
+    radio_write_status("error", 0, seq);
     return NULL;
 }
 
-int platform_radio_play(const char *url)
+int platform_radio_play(const char *url, unsigned int seq)
 {
     if (!url || (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0))
         return -1;
@@ -2610,15 +2744,16 @@ int platform_radio_play(const char *url)
     platform_radio_stop();
     if (radio_api_resolve() != 0)
     {
-        radio_write_status("error", 0);
+        radio_write_status("error", 0, (uint32_t)seq);
         return -1;
     }
     pthread_mutex_lock(&g_radio_mutex);
     snprintf(g_radio_url, sizeof(g_radio_url), "%s", url);
     g_radio_stop_req = 0;
+    g_radio_seq = (uint32_t)seq;
     uint32_t gen = ++g_radio_gen;
     pthread_mutex_unlock(&g_radio_mutex);
-    radio_write_status("buffering", 0);
+    radio_write_status("buffering", 0, (uint32_t)seq);
 
     pthread_t tid;
     pthread_attr_t attr;
@@ -2628,7 +2763,7 @@ int platform_radio_play(const char *url)
     if (pthread_create(&tid, &attr, radio_stream_thread, (void *)(uintptr_t)gen) != 0)
     {
         pthread_attr_destroy(&attr);
-        radio_write_status("error", 0);
+        radio_write_status("error", 0, (uint32_t)seq);
         return -1;
     }
     pthread_attr_destroy(&attr);

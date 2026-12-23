@@ -653,19 +653,28 @@ void api_server_check_commands(void)
     {
         char rurl[512] = {0};
         char rname[96] = {0};
+        int rseq = 0;
         if (parse_json_str(buf, "url", rurl, sizeof(rurl)) == 0 && rurl[0]) {
             parse_json_str(buf, "name", rname, sizeof(rname));
-            extern int platform_radio_play(const char *url);
-            int rc = platform_radio_play(rurl);
-            PLOG_I(TAG, "radio_play '%s' -> rc=%d", rname, rc);
+            parse_json_int(buf, "seq", &rseq);
+            extern int platform_radio_play(const char *url, unsigned int seq);
+            int rc = platform_radio_play(rurl, (unsigned int)(rseq > 0 ? rseq : 0));
+            PLOG_I(TAG, "radio_play '%s' seq=%d -> rc=%d", rname, rseq, rc);
         } else {
             PLOG_W(TAG, "radio_play 缺少 url");
         }
     }
     else if (strcmp(cmd, "radio_stop") == 0)
     {
-        extern void platform_radio_stop(void);
-        platform_radio_stop();
+        int rseq = 0;
+        parse_json_int(buf, "seq", &rseq);
+        if (rseq > 0) {
+            extern void platform_radio_stop_with_seq(unsigned int seq);
+            platform_radio_stop_with_seq((unsigned int)rseq);
+        } else {
+            extern void platform_radio_stop(void);
+            platform_radio_stop();
+        }
     }
     else if (strcmp(cmd, "stop_music") == 0)
     {

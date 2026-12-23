@@ -107,12 +107,13 @@ void platform_alarm_stop(void);
  * @param url 电台流地址（http:// 开头）
  * @return 0=已开始连接播放, -1=失败
  */
-int platform_radio_play(const char *url);
+int platform_radio_play(const char *url, unsigned int seq);
 
 /**
  * @brief 立即停止网络电台
  */
 void platform_radio_stop(void);
+void platform_radio_stop_with_seq(unsigned int seq);
 
 /**
  * @brief 查询网络电台是否在播
