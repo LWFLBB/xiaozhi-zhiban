@@ -3611,6 +3611,8 @@ int main(int argc, char *argv[])
         if (app->pending_api_wakeup)
         {
             app->pending_api_wakeup = 0;
+            /* 学习投屏/工作台唤醒前先停音乐，与语音唤醒(on_wakeup_event)一致，避免双声叠播 */
+            platform_music_stop();
             FILE *pf = fopen("/tmp/study_prompt.txt", "r");
             if (pf)
             {
