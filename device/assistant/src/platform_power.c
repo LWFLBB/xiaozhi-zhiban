@@ -3151,7 +3151,7 @@ static void *story_fetch_thread(void *arg)
         return NULL;
     }
     setvbuf(fp, NULL, _IOFBF, 32768);
-    mhttp_sink_t sink = {file_sink_write, fp, 0, 0, 0, "AppleCoreMedia/1.0", 131072};
+    mhttp_sink_t sink = {file_sink_write, fp, 0, 0, 0, "AppleCoreMedia/1.0", 32768};
     int rc = mhttp_fetch_internal(ctx->url, &sink, 12);
     fclose(fp);
 
@@ -3161,7 +3161,7 @@ static void *story_fetch_thread(void *arg)
         return NULL;
     }
 
-    if (sink.total_written >= 256 && (rc == 0 || sink.total_written >= 131072)) {
+    if (sink.total_written >= 256 && (rc == 0 || sink.total_written >= 32768)) {
         int rrc = rename("/tmp/story_feed.xml.tmp", "/tmp/story_feed.xml");
         story_write_status("/tmp/story_feed_status.json", ctx->seq, rrc == 0 ? "ok" : "error");
         PLOG_I("STORY", "RSS 拉取成功: %zu bytes rename=%d (seq=%u)", sink.total_written, rrc, ctx->seq);
