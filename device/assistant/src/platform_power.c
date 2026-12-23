@@ -2425,6 +2425,7 @@ int platform_music_play_local_prev(char *out_name, size_t out_sz)
 /* ---- 网络电台流（smart_player live:// 通道） ----
  * libsmart_player_api.so ABI（反汇编确认，无 handle，函数内部走 send_service_cmd）:
  *   splayer_open() -> int (start_service("smart_player"))
+ *   splayer_set_mode(mode) -> int  (1=sair，原厂 music.so 播放前必调，否则 set_file/play 空转)
  *   splayer_set_file(url) -> int   (r0=url，长度含'\0'<=1024)
  *   splayer_play() / splayer_stop() / splayer_close() -> int
  *   splayer_set_volume(vol) -> int
@@ -2438,6 +2439,7 @@ static void *s_sp_lib = NULL;
 static sp_str_fn s_sp_set_file = NULL;
 static sp_void_fn s_sp_open = NULL, s_sp_play = NULL, s_sp_stop = NULL, s_sp_close = NULL;
 static sp_int_fn s_sp_vol = NULL;
+static sp_int_fn s_sp_mode = NULL;
 
 static volatile int g_radio_playing = 0;
 static volatile int g_radio_stop_req = 0;
@@ -2462,6 +2464,7 @@ static int radio_api_resolve(void)
     s_sp_stop = (sp_void_fn)dlsym(s_sp_lib, "splayer_stop");
     s_sp_close = (sp_void_fn)dlsym(s_sp_lib, "splayer_close");
     s_sp_vol = (sp_int_fn)dlsym(s_sp_lib, "splayer_set_volume");
+    s_sp_mode = (sp_int_fn)dlsym(s_sp_lib, "splayer_set_mode");
     if (!s_sp_open || !s_sp_set_file || !s_sp_play || !s_sp_stop || !s_sp_close)
     {
         PLOG_W("RADIO", "smart_player API 符号缺失");
@@ -2548,6 +2551,14 @@ static void *radio_stream_thread(void *arg)
         radio_write_status("error", 0);
         return NULL;
     }
+    /* 关键：smart_player 必须先切到 mode 1(sair)。反汇编原厂 music.so 确认其
+     * 播放前 splayer_set_mode(1)；不切模式时 set_file/play 返回成功但不出声 */
+    if (s_sp_mode)
+    {
+        int mrc = s_sp_mode(1);
+        PLOG_I("RADIO", "splayer_set_mode(1) rc=%d", mrc);
+        usleep(80 * 1000);
+    }
     rc = s_sp_set_file(live_url);
     if (rc < 0) {
         PLOG_W("RADIO", "splayer_set_file 失败 rc=%d url=%s", rc, live_url);
@@ -2571,7 +2582,7 @@ static void *radio_stream_thread(void *arg)
     {
         g_radio_playing = 1;
         radio_write_status("playing", 1);
-        PLOG_I("RADIO", "电台起播: %s", g_radio_name);
+        PLOG_I("RADIO", "电台起播: %s", live_url);
     }
 
     while (!g_radio_stop_req && gen == g_radio_gen)
@@ -2584,7 +2595,7 @@ static void *radio_stream_thread(void *arg)
     pthread_mutex_unlock(&g_radio_mutex);
     if (current)
         radio_write_status("stopped", 0);
-    PLOG_I("RADIO", "电台停止: %s", g_radio_name);
+    PLOG_I("RADIO", "电台停止: %s", url);
     return NULL;
 }
 
