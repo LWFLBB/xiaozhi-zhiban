@@ -2425,7 +2425,9 @@ int platform_music_play_local_prev(char *out_name, size_t out_sz)
 /* ---- 网络电台流（smart_player live:// 通道） ----
  * libsmart_player_api.so ABI（反汇编确认，无 handle，函数内部走 send_service_cmd）:
  *   splayer_open() -> int (start_service("smart_player"))
- *   splayer_set_mode(mode) -> int  (1=sair，原厂 music.so 播放前必调，否则 set_file/play 空转)
+ *   splayer_set_mode(mode) -> int  (枚举: 1=mnavi 2=sair 3=mqtt 4=bt 5=aimusic 6=linein
+ *                                   7=cloudmusic 8=olmedia；2(sair) 走内置 sp_controler 直接播 URL，
+ *                                   1(mnavi) 需要台单，单传 set_file 不会出声)
  *   splayer_set_file(url) -> int   (r0=url，长度含'\0'<=1024)
  *   splayer_play() / splayer_stop() / splayer_close() -> int
  *   splayer_set_volume(vol) -> int
@@ -2551,12 +2553,12 @@ static void *radio_stream_thread(void *arg)
         radio_write_status("error", 0);
         return NULL;
     }
-    /* 关键：smart_player 必须先切到 mode 1(sair)。反汇编原厂 music.so 确认其
-     * 播放前 splayer_set_mode(1)；不切模式时 set_file/play 返回成功但不出声 */
+    /* 关键：smart_player 必须先切到 mode 2(sair)。不切模式时 set_file/play
+     * 返回成功但不出声；mode 1(mnavi) 需要台单，单 URL 电台必须走 sair 模式 */
     if (s_sp_mode)
     {
-        int mrc = s_sp_mode(1);
-        PLOG_I("RADIO", "splayer_set_mode(1) rc=%d", mrc);
+        int mrc = s_sp_mode(2);
+        PLOG_I("RADIO", "splayer_set_mode(2) rc=%d", mrc);
         usleep(80 * 1000);
     }
     rc = s_sp_set_file(live_url);
