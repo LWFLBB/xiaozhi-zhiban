@@ -16,6 +16,9 @@
 #include <ctype.h>
 #include <errno.h>
 #include <sys/socket.h>
+#include <sys/select.h>
+#include <netinet/in.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <netdb.h>
@@ -2555,6 +2558,279 @@ static void radio_sleep(uint32_t gen, int ms)
     }
 }
 
+/* ---- 本地 HLS 播放列表代理 ----
+ * 原厂 music_player 支持 m3u8，但解析协议相对切片地址(//ls-hw-ot.qtfm.cn/...)
+ * 时会拼成 http://ls.qingting.fm//ls-hw... 导致 404；同时 lhttp.qingting.fm
+ * 的 mp3 直播流在当前网络只有 3~11KB/s 会频繁断流，而 HLS 切片走 qtfm.cn
+ * CDN 速度正常。这里在 127.0.0.1 起一个极简代理：向 ls.qingting.fm 拉取
+ * 播放列表，把 // 开头改成 http:// 绝对地址后返回给 music_player；切片仍由
+ * 播放器直连 CDN 下载。 */
+#define RADIO_PROXY_PORT 19731
+
+static int g_radio_proxy_fd = -1;
+static volatile int g_radio_proxy_started = 0;
+
+static int radio_tcp_connect(const char *host, int port, int timeout_ms)
+{
+    char portstr[16];
+    snprintf(portstr, sizeof(portstr), "%d", port);
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, portstr, &hints, &res) != 0 || !res)
+        return -1;
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next)
+    {
+        int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s < 0) continue;
+        int flags = fcntl(s, F_GETFL, 0);
+        fcntl(s, F_SETFL, flags | O_NONBLOCK);
+        int rc = connect(s, ai->ai_addr, ai->ai_addrlen);
+        if (rc < 0 && errno == EINPROGRESS)
+        {
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(s, &wfds);
+            struct timeval tv;
+            tv.tv_sec = timeout_ms / 1000;
+            tv.tv_usec = (timeout_ms % 1000) * 1000;
+            rc = select(s + 1, NULL, &wfds, NULL, &tv);
+            if (rc > 0)
+            {
+                int soerr = 0;
+                socklen_t sl = sizeof(soerr);
+                getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+                if (soerr == 0)
+                {
+                    fcntl(s, F_SETFL, flags);
+                    struct timeval tio;
+                    tio.tv_sec = timeout_ms / 1000;
+                    tio.tv_usec = (timeout_ms % 1000) * 1000;
+                    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tio, sizeof(tio));
+                    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tio, sizeof(tio));
+                    fd = s;
+                    break;
+                }
+            }
+            close(s);
+        }
+        else if (rc == 0)
+        {
+            fcntl(s, F_SETFL, flags);
+            struct timeval tio;
+            tio.tv_sec = timeout_ms / 1000;
+            tio.tv_usec = (timeout_ms % 1000) * 1000;
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tio, sizeof(tio));
+            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tio, sizeof(tio));
+            fd = s;
+            break;
+        }
+        else
+        {
+            close(s);
+        }
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+
+static int radio_proxy_fetch_playlist(const char *path, char *out, size_t out_sz)
+{
+    int fd = radio_tcp_connect("ls.qingting.fm", 80, 4000);
+    if (fd < 0) return -1;
+    char req[256];
+    int rl = snprintf(req, sizeof(req),
+                      "GET %s HTTP/1.0\r\nHost: ls.qingting.fm\r\n"
+                      "User-Agent: okhttp/3.12\r\nConnection: close\r\n\r\n",
+                      path);
+    if (rl <= 0 || (size_t)rl >= sizeof(req) || send(fd, req, rl, 0) != rl)
+    {
+        close(fd);
+        return -1;
+    }
+    char raw[8192];
+    size_t total = 0;
+    while (total < sizeof(raw) - 1)
+    {
+        ssize_t n = recv(fd, raw + total, sizeof(raw) - 1 - total, 0);
+        if (n > 0) { total += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    close(fd);
+    raw[total] = '\0';
+    if (total < 16 || strncmp(raw, "HTTP/1.", 7) != 0) return -1;
+    char *sp = strchr(raw, ' ');
+    if (!sp || atoi(sp + 1) != 200) return -1;
+    char *hdr_end = strstr(raw, "\r\n\r\n");
+    if (!hdr_end) return -1;
+    const char *body = hdr_end + 4;
+    const char *p = body;
+    const char *end = raw + total;
+    size_t j = 0;
+    while (p < end)
+    {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (len > 0 && p[len - 1] == '\r') len--;
+        size_t rem = out_sz - 1 - j;
+        int w;
+        if (len >= 2 && p[0] == '/' && p[1] == '/')
+            w = snprintf(out + j, rem, "http:%.*s\n", (int)len, p);
+        else if (len >= 1 && p[0] == '/')
+            w = snprintf(out + j, rem, "http://ls.qingting.fm%.*s\n", (int)len, p);
+        else
+            w = snprintf(out + j, rem, "%.*s\n", (int)len, p);
+        if (w < 0) break;
+        if ((size_t)w >= rem) { j = out_sz - 1; break; }
+        j += (size_t)w;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    out[j] = '\0';
+    return j > 0 ? 0 : -1;
+}
+
+static void radio_proxy_handle_client(int cfd)
+{
+    struct timeval tv;
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    char rbuf[512];
+    ssize_t n = recv(cfd, rbuf, sizeof(rbuf) - 1, 0);
+    if (n <= 0) { close(cfd); return; }
+    rbuf[n] = '\0';
+    char method[8] = {0};
+    char path[128] = {0};
+    if (sscanf(rbuf, "%7s %127s", method, path) != 2 || strcmp(method, "GET") != 0)
+    {
+        close(cfd);
+        return;
+    }
+    int valid = (strncmp(path, "/live/", 6) == 0 && strlen(path) <= 96 &&
+                 strstr(path, "..") == NULL);
+    for (const char *q = path; valid && *q; q++)
+    {
+        if (!isalnum((unsigned char)*q) && *q != '/' && *q != '.' &&
+            *q != '_' && *q != '-')
+            valid = 0;
+    }
+    if (!valid)
+    {
+        const char *resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        send(cfd, resp, strlen(resp), 0);
+        close(cfd);
+        return;
+    }
+    char *body = (char *)malloc(4096);
+    if (!body)
+    {
+        close(cfd);
+        return;
+    }
+    if (radio_proxy_fetch_playlist(path, body, 4096) != 0)
+    {
+        const char *resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        send(cfd, resp, strlen(resp), 0);
+    }
+    else
+    {
+        size_t blen = strlen(body);
+        char hdr[256];
+        int hl = snprintf(hdr, sizeof(hdr),
+                          "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\n"
+                          "Content-Length: %u\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                          (unsigned int)blen);
+        if (hl > 0 && send(cfd, hdr, (size_t)hl, 0) == hl)
+            send(cfd, body, blen, 0);
+    }
+    free(body);
+    close(cfd);
+}
+
+static void *radio_proxy_client_thread(void *arg)
+{
+    int cfd = (int)(intptr_t)arg;
+    radio_proxy_handle_client(cfd);
+    return NULL;
+}
+
+static void *radio_proxy_accept_thread(void *arg)
+{
+    (void)arg;
+    for (;;)
+    {
+        int cfd = accept(g_radio_proxy_fd, NULL, NULL);
+        if (cfd < 0)
+        {
+            if (errno == EINTR) continue;
+            usleep(100 * 1000);
+            continue;
+        }
+        pthread_t tid;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 48 * 1024);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&tid, &attr, radio_proxy_client_thread, (void *)(intptr_t)cfd) != 0)
+            close(cfd);
+        pthread_attr_destroy(&attr);
+    }
+    return NULL;
+}
+
+static int radio_proxy_start(void)
+{
+    if (g_radio_proxy_started) return 0;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(RADIO_PROXY_PORT);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 8) < 0)
+    {
+        PLOG_W("RADIO", "HLS 本地代理监听失败: %s", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    g_radio_proxy_fd = fd;
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 32 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&tid, &attr, radio_proxy_accept_thread, NULL) != 0)
+    {
+        pthread_attr_destroy(&attr);
+        close(fd);
+        g_radio_proxy_fd = -1;
+        return -1;
+    }
+    pthread_attr_destroy(&attr);
+    g_radio_proxy_started = 1;
+    PLOG_I("RADIO", "HLS 本地代理已启动 127.0.0.1:%d", RADIO_PROXY_PORT);
+    return 0;
+}
+
+static void radio_build_stream_url(const char *url, char *out, size_t out_sz)
+{
+    const char *prefix = "http://ls.qingting.fm/live/";
+    size_t plen = strlen(prefix);
+    if (strncmp(url, prefix, plen) == 0)
+        snprintf(out, out_sz, "http://127.0.0.1:%d/live/%s", RADIO_PROXY_PORT, url + plen);
+    else
+        snprintf(out, out_sz, "%s", url);
+}
+
 /* 电台拉流主线程：全程持 g_radio_mutex 串行化所有 smart_player 调用。
  * 起播前最多重试 2 次，15s 未真正 playing 视为失败；起播后持续查询
  * smart_player 状态（0=switching 1=file setted 2=playing 3=paused
@@ -2572,7 +2848,9 @@ static void *radio_stream_thread(void *arg)
     }
     snprintf(url, sizeof(url), "%s", g_radio_url);
     uint32_t seq = g_radio_seq;
-    snprintf(live_url, sizeof(live_url), "live://%s", url);
+    char stream_url[560];
+    radio_build_stream_url(url, stream_url, sizeof(stream_url));
+    snprintf(live_url, sizeof(live_url), "live://%s", stream_url);
     if (radio_api_resolve() != 0)
     {
         g_radio_playing = 0;
@@ -2743,6 +3021,11 @@ int platform_radio_play(const char *url, unsigned int seq)
     platform_music_stop();
     platform_radio_stop();
     if (radio_api_resolve() != 0)
+    {
+        radio_write_status("error", 0, (uint32_t)seq);
+        return -1;
+    }
+    if (strncmp(url, "http://ls.qingting.fm/live/", strlen("http://ls.qingting.fm/live/")) == 0 && radio_proxy_start() != 0)
     {
         radio_write_status("error", 0, (uint32_t)seq);
         return -1;
