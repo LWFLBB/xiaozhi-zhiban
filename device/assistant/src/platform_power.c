@@ -909,6 +909,11 @@ static int mhttp_fetch_internal(const char *start_url, mhttp_sink_t *sink, int t
                         break;
                     }
                     sink->total_written += take;
+                    if (sink->max_bytes > 0 && sink->total_written >= sink->max_bytes)
+                    {
+                        done = 1;
+                        break;
+                    }
                     memmove(cbuf, cbuf + take, cbuf_len - take);
                     cbuf_len -= take;
                     need -= take;
@@ -3157,9 +3162,9 @@ static void *story_fetch_thread(void *arg)
     }
 
     if (sink.total_written >= 256 && (rc == 0 || sink.total_written >= 131072)) {
-        rename("/tmp/story_feed.xml.tmp", "/tmp/story_feed.xml");
-        story_write_status("/tmp/story_feed_status.json", ctx->seq, "ok");
-        PLOG_I("STORY", "RSS 拉取成功: %zu bytes (seq=%u)", sink.total_written, ctx->seq);
+        int rrc = rename("/tmp/story_feed.xml.tmp", "/tmp/story_feed.xml");
+        story_write_status("/tmp/story_feed_status.json", ctx->seq, rrc == 0 ? "ok" : "error");
+        PLOG_I("STORY", "RSS 拉取成功: %zu bytes rename=%d (seq=%u)", sink.total_written, rrc, ctx->seq);
     } else {
         unlink("/tmp/story_feed.xml.tmp");
         story_write_status("/tmp/story_feed_status.json", ctx->seq, "error");
@@ -3240,9 +3245,9 @@ static void *story_play_thread(void *arg)
 int platform_story_play_url(const char *url, int start_ms, unsigned int seq)
 {
     if (!url || !url[0]) return -1;
-    g_music_gen++;
-    g_music_stop_req = 0;
     platform_music_stop();
+    g_music_stop_req = 0;
+    g_music_gen++;
     story_write_status("/tmp/story_dl_status.json", seq, "downloading");
 
     story_task_ctx_t *ctx = (story_task_ctx_t *)calloc(1, sizeof(story_task_ctx_t));
