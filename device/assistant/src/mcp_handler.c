@@ -650,28 +650,52 @@ static int exec_tool(mcp_handler_t *mcp, const char *name, const char *args_json
         return 0;
     }
 
-    /* 设备端免费点歌 (酷我公开音源 + 原生 music_player) */
+    /* 设备端免费点歌 (多音源 + 原生 music_player) */
     if (strcmp(name, "self.music.play_song") == 0)
     {
         char song[128] = {0};
+        char singer[64] = {0};
         find_string(args_json, args_len, "song", song, sizeof(song));
         if (song[0] == '\0')
             find_string(args_json, args_len, "query", song, sizeof(song));
+        find_string(args_json, args_len, "singer", singer, sizeof(singer));
+        if (singer[0] == '\0')
+            find_string(args_json, args_len, "artist", singer, sizeof(singer));
         if (song[0] == '\0')
         {
-            snprintf(result, result_size, "missing song name");
-            return -1;
+            snprintf(result, result_size, "NOT_FOUND: missing song name. Tell the user you didn't catch which song they want.");
+            return 0;
         }
         char title[128] = {0};
-        if (platform_music_play_song(song, title, sizeof(title)) == 0)
+        extern int platform_music_play_song(const char *query, const char *singer, char *out_title, size_t out_title_sz);
+        int rc = platform_music_play_song(song, singer, title, sizeof(title));
+        if (rc == 0)
         {
             snprintf(result, result_size,
                      "Playing '%s' on device speaker now. Reply in one short cheerful sentence and stop talking so the song plays.",
                      title);
             return 0;
         }
-        snprintf(result, result_size, "song not found: %s", song);
-        return -1;
+        if (rc == -3)
+        {
+            snprintf(result, result_size,
+                     "NOT_FOUND(COPYRIGHT): '%s' has no full licensed version available on free music sources. "
+                     "Reply in one short honest Chinese sentence: this song cannot be played because of copyright restrictions, and it is NOT playing. Never pretend it is playing or play a cover instead.",
+                     title[0] ? title : song);
+            return 0;
+        }
+        if (rc == -2)
+        {
+            snprintf(result, result_size,
+                     "NOT_FOUND: no matching song found for '%s'. "
+                     "Reply in one short honest Chinese sentence that you couldn't find this song, and it is NOT playing. Never pretend it is playing.",
+                     title[0] ? title : song);
+            return 0;
+        }
+        snprintf(result, result_size,
+                 "NOT_FOUND: failed to play '%s'. Reply in one short honest Chinese sentence that it could not be played.",
+                 song);
+        return 0;
     }
 
     if (strcmp(name, "self.music.stop") == 0)
@@ -1107,7 +1131,7 @@ void mcp_handler_process_message(mcp_handler_t *mcp, const char *json, size_t le
                 int n = snprintf(json, sizeof(json),
                                  "{\"type\":\"mcp\",\"payload\":{\"jsonrpc\":\"2.0\",\"id\":%lld,"
                                  "\"result\":{\"tools\":["
-                                 "{\"name\":\"self.music.play_song\",\"description\":\"Play a song or children's song directly on device speaker. ALWAYS call this when user wants to listen to music/songs/儿歌 (放歌/听歌/想听/放儿歌/播放音乐/唱首歌).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"song\":{\"type\":\"string\",\"description\":\"Song name, e.g. 小星星, 两只老虎\"}},\"required\":[\"song\"]}},"
+                                 "{\"name\":\"self.music.play_song\",\"description\":\"Play a song or children's song directly on device speaker. ALWAYS call this when user wants to listen to music/songs/儿歌 (放歌/听歌/想听/放儿歌/播放音乐/唱首歌). If the user names a singer/artist, put only the song title in 'song' and the artist in 'singer' (e.g. 周杰伦的稻香 -> song=稻香, singer=周杰伦); do not pass generic words like 儿歌 as singer. If the result says NOT_FOUND, honestly tell the user you couldn't find/play it; never pretend it is playing.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"song\":{\"type\":\"string\",\"description\":\"Song title only, e.g. 小星星, 两只老虎\"},\"singer\":{\"type\":\"string\",\"description\":\"Optional singer/artist name if the user mentioned one; omit otherwise\"}},\"required\":[\"song\"]}},"
                                  "{\"name\":\"self.music.stop\",\"description\":\"Stop currently playing music. 停止播放音乐/别唱了/暂停\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
                                  "{\"name\":\"self.study.hanzi\",\"description\":\"Primary school Hanzi learning card & local progress ledger on screen. 学汉字/认字/考汉字/识字卡/查学习进度/学完了/记住了/继续学/还要学\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"next (pick next/review char and show on screen; MUST call when user says 继续/要继续), show (display specific char), master (mark char mastered +1 star), review (add to review list), status (check ledger & daily todos), close (return to clock)\"},\"char\":{\"type\":\"string\",\"description\":\"Single Chinese character, e.g. 火\"},\"pinyin\":{\"type\":\"string\",\"description\":\"Optional pinyin with tone\"},\"words\":{\"type\":\"string\",\"description\":\"Optional example words\"},\"hint\":{\"type\":\"string\",\"description\":\"Optional fun memory hint\"},\"quiz\":{\"type\":\"integer\",\"description\":\"1=hide pinyin for quiz, 0=normal\"}},\"required\":[\"action\"]}},"
                                  "{\"name\":\"self.study.math\",\"description\":\"Arithmetic (+, -, *, /) learning card respecting parent-configured number range. ALWAYS use action=next for a new problem or when user says 继续! 玩数学游戏/出数学题/加减乘除/凑十法/下一题/答对了/继续学\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"next (pick fresh problem in parent range, RECOMMENDED; MUST call when user says 继续/要继续), show (specific numbers), hint (show visual hint), correct (celebrate +1 star and ask for next), close (return to clock)\"},\"a\":{\"type\":\"integer\",\"description\":\"Optional first number 0-999\"},\"b\":{\"type\":\"integer\",\"description\":\"Optional second number 0-999\"},\"op\":{\"type\":\"string\",\"description\":\"Optional +, -, *, /\"},\"hint\":{\"type\":\"integer\",\"description\":\"1=show hint, 0=normal\"}},\"required\":[\"action\"]}},"

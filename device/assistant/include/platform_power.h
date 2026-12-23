@@ -67,13 +67,14 @@ int platform_media_play_file(const char *path);
 int platform_media_is_playing(void);
 
 /**
- * @brief 设备端搜索并播放酷我免费音乐/儿歌（异步，TTS播完后自动起播）
+ * @brief 设备端搜索并播放免费音乐/儿歌（异步，TTS播完后自动起播）
  * @param query 歌曲名或关键词（UTF-8）
- * @param out_title 成功时写入歌曲名（含歌手）
+ * @param singer 可选歌手名（UTF-8），为空则仅按歌名匹配
+ * @param out_title 成功时写入歌曲名（含歌手）；未找到时写入请求歌名
  * @param out_title_sz 缓冲区长度
- * @return 0=找到歌曲并已开始下载播放，-1=未找到或失败
+ * @return 0=已开始下载播放，-2=未找到匹配歌曲，-3=版权受限无完整正版，-1=内部失败
  */
-int platform_music_play_song(const char *query, char *out_title, size_t out_title_sz);
+int platform_music_play_song(const char *query, const char *singer, char *out_title, size_t out_title_sz);
 
 /**
  * @brief 立即停止当前正在播放的音乐

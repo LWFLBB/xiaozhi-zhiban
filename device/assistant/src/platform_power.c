@@ -706,6 +706,7 @@ static int mhttp_fetch_internal(const char *start_url, mhttp_sink_t *sink, int t
             status = atoi(sp + 1);
 
         int is_chunked = 0;
+        long long content_length = -1;
         char location[1024] = {0};
         const char *line = hdr;
         while (line < hdr_end)
@@ -720,6 +721,14 @@ static int mhttp_fetch_internal(const char *start_url, mhttp_sink_t *sink, int t
                     v++;
                 if (ci_starts_with(v, "chunked"))
                     is_chunked = 1;
+            }
+            else if (ci_starts_with(line, "Content-Length:"))
+            {
+                const char *v = line + 15;
+                while (v < eol && (*v == ' ' || *v == '\t'))
+                    v++;
+                if (v < eol && isdigit((unsigned char)*v))
+                    content_length = strtoll(v, NULL, 10);
             }
             else if (ci_starts_with(line, "Location:"))
             {
@@ -767,6 +776,7 @@ static int mhttp_fetch_internal(const char *start_url, mhttp_sink_t *sink, int t
             return -1;
         }
 
+        int chunk_complete = 0;
         if (!is_chunked)
         {
             if (rem_len > 0)
@@ -793,7 +803,13 @@ static int mhttp_fetch_internal(const char *start_url, mhttp_sink_t *sink, int t
                 if (n <= 0)
                     break;
                 if (sink->write_fn(sink->ud, io_buf, (size_t)n) != 0)
-                    break;
+                {
+                    /* 输出端失败(缓冲区满/写盘失败): 不能当成功截断交付 */
+                    free(io_buf);
+                    mhttp_close(conn);
+                    free(conn);
+                    return -1;
+                }
                 sink->total_written += (size_t)n;
             }
         }
@@ -853,7 +869,10 @@ static int mhttp_fetch_internal(const char *start_url, mhttp_sink_t *sink, int t
                 memmove(cbuf, crlf + 2, cbuf_len - head_used);
                 cbuf_len -= head_used;
                 if (chunk_sz == 0)
+                {
+                    chunk_complete = 1;
                     break;
+                }
 
                 size_t need = (size_t)chunk_sz;
                 while (need > 0)
@@ -902,9 +921,181 @@ static int mhttp_fetch_internal(const char *start_url, mhttp_sink_t *sink, int t
         free(io_buf);
         mhttp_close(conn);
         free(conn);
+        /* 完整性校验: 断流/超时/写失败都不能把半截文件当成功交付 */
+        if (!is_chunked && content_length >= 0 && sink->total_written != (size_t)content_length)
+            return -1;
+        if (is_chunked && !chunk_complete)
+            return -1;
         return sink->total_written > 0 ? 0 : -1;
     }
     return -1;
+}
+
+/* 轻量大小探测: HEAD 读 Content-Length (无则回退 GET Range: bytes=0-0 读 Content-Range),
+ * 只取响应头不落盘。返回文件字节数; 无法获知时 -1 (调用方按不拦截处理) */
+static long long music_http_probe_size(const char *start_url, int timeout_sec)
+{
+    char cur_url[1024];
+    snprintf(cur_url, sizeof(cur_url), "%s", start_url);
+
+    for (int attempt = 0; attempt < 2; attempt++)
+    {
+        char probe_url[1024];
+        snprintf(probe_url, sizeof(probe_url), "%s", cur_url);
+        int use_range = (attempt == 1);
+        int resolved = 0;
+        for (int hop = 0; hop < 5 && !resolved; hop++)
+        {
+            int is_https = 0;
+            char host[192], port[16], path[768];
+            if (mhttp_parse_url(probe_url, &is_https, host, sizeof(host), port, sizeof(port), path, sizeof(path)) != 0)
+                break;
+            mhttp_conn_t *conn = (mhttp_conn_t *)calloc(1, sizeof(mhttp_conn_t));
+            if (!conn)
+                break;
+            if (mhttp_connect(conn, is_https, host, port, timeout_sec) != 0)
+            {
+                free(conn);
+                break;
+            }
+            char req[1400];
+            int rlen;
+            if (use_range)
+                rlen = snprintf(req, sizeof(req),
+                                "GET %s HTTP/1.1\r\n"
+                                "Host: %s\r\n"
+                                "User-Agent: Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36\r\n"
+                                "Accept: */*\r\n"
+                                "Range: bytes=0-0\r\n"
+                                "Connection: close\r\n\r\n",
+                                path, host);
+            else
+                rlen = snprintf(req, sizeof(req),
+                                "HEAD %s HTTP/1.1\r\n"
+                                "Host: %s\r\n"
+                                "User-Agent: Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36\r\n"
+                                "Accept: */*\r\n"
+                                "Connection: close\r\n\r\n",
+                                path, host);
+            if (rlen <= 0 || rlen >= (int)sizeof(req) || mhttp_write_all(conn, req, (size_t)rlen) != 0)
+            {
+                mhttp_close(conn);
+                free(conn);
+                break;
+            }
+            char hdr[4096];
+            size_t hlen = 0;
+            char *hdr_end = NULL;
+            while (hlen + 1 < sizeof(hdr))
+            {
+                int n = mhttp_read_some(conn, hdr + hlen, sizeof(hdr) - 1 - hlen);
+                if (n <= 0)
+                    break;
+                hlen += (size_t)n;
+                hdr[hlen] = '\0';
+                hdr_end = strstr(hdr, "\r\n\r\n");
+                if (hdr_end)
+                    break;
+            }
+            if (!hdr_end)
+            {
+                mhttp_close(conn);
+                free(conn);
+                break;
+            }
+            int status = 0;
+            const char *sp = strchr(hdr, ' ');
+            if (sp)
+                status = atoi(sp + 1);
+
+            long long content_length = -1;
+            long long range_total = -1;
+            char location[1024] = {0};
+            const char *line = hdr;
+            while (line < hdr_end)
+            {
+                const char *eol = strstr(line, "\r\n");
+                if (!eol || eol > hdr_end)
+                    eol = hdr_end;
+                if (ci_starts_with(line, "Content-Length:"))
+                {
+                    const char *v = line + 15;
+                    while (v < eol && (*v == ' ' || *v == '\t'))
+                        v++;
+                    if (v < eol && isdigit((unsigned char)*v))
+                        content_length = strtoll(v, NULL, 10);
+                }
+                else if (ci_starts_with(line, "Content-Range:"))
+                {
+                    const char *slash = memchr(line, '/', (size_t)(eol - line));
+                    if (slash && slash + 1 < eol && isdigit((unsigned char)slash[1]))
+                        range_total = strtoll(slash + 1, NULL, 10);
+                }
+                else if (ci_starts_with(line, "Location:"))
+                {
+                    const char *v = line + 9;
+                    while (v < eol && (*v == ' ' || *v == '\t'))
+                        v++;
+                    size_t l = (size_t)(eol - v);
+                    if (l > 0 && l < sizeof(location))
+                    {
+                        memcpy(location, v, l);
+                        location[l] = '\0';
+                    }
+                }
+                line = eol + 2;
+            }
+            mhttp_close(conn);
+            free(conn);
+
+            if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && location[0])
+            {
+                if (strncmp(location, "http://", 7) == 0 || strncmp(location, "https://", 8) == 0)
+                    snprintf(probe_url, sizeof(probe_url), "%s", location);
+                else if (location[0] == '/')
+                    snprintf(probe_url, sizeof(probe_url), "%s://%s%s", is_https ? "https" : "http", host, location);
+                else
+                    break;
+                continue;
+            }
+            resolved = 1;
+            if (use_range && range_total > 0)
+                return range_total;
+            if (status == 200 && content_length > 0)
+                return content_length;
+            if (status == 206 && range_total > 0)
+                return range_total;
+            break;
+        }
+    }
+    return -1;
+}
+
+/* 片段判定: 实际字节数明显小于标注时长对应的最低码率(64kbps=8KB/s)即判为试听片段 */
+static int music_size_looks_like_clip(long long bytes, int dur_sec)
+{
+    if (bytes <= 0)
+        return 0; /* 未知大小时不拦截 */
+    if (dur_sec >= 30)
+    {
+        long long min_bytes = (long long)dur_sec * 8LL * 1024LL;
+        return bytes < min_bytes ? 1 : 0;
+    }
+    return bytes < 250LL * 1024LL ? 1 : 0;
+}
+
+/* URL 校验: 返回 0 = 时长与体积相符(或无法判定), -1 = 明确是片段/无效 */
+static int music_url_ok(const char *url, int dur_sec, const char *tag)
+{
+    long long bytes = music_http_probe_size(url, 8);
+    if (bytes <= 0)
+        return 0;
+    if (music_size_looks_like_clip(bytes, dur_sec))
+    {
+        PLOG_W("MUSIC", "[%s] 判定为试听片段, 跳过: %lldKB / 标注%ds", tag, bytes / 1024, dur_sec);
+        return -1;
+    }
+    return 0;
 }
 
 typedef struct
@@ -1186,7 +1377,267 @@ static void *music_play_thread(void *arg)
     return NULL;
 }
 
-static int resolve_via_gdstudio(const char *encoded, const char *query,
+/* 匹配归一化: 去 HTML 实体/空白, ASCII 小写, 保留中文 UTF-8 字节 */
+static void music_match_norm(const char *src, char *dst, size_t dst_sz)
+{
+    size_t o = 0;
+    if (!dst || dst_sz == 0)
+        return;
+    if (src)
+    {
+        for (const char *p = src; *p && o + 1 < dst_sz;)
+        {
+            if (*p == '&')
+            {
+                if (strncmp(p, "&nbsp;", 6) == 0) { p += 6; continue; }
+                if (strncmp(p, "&apos;", 6) == 0) { p += 6; continue; }
+                if (strncmp(p, "&amp;", 5) == 0) { p += 5; continue; }
+                if (strncmp(p, "&quot;", 6) == 0) { p += 6; continue; }
+            }
+            if ((unsigned char)*p <= ' ') { p++; continue; }
+            unsigned char c = (unsigned char)*p;
+            dst[o++] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
+            p++;
+        }
+    }
+    dst[o] = '\0';
+}
+
+static void music_html_unescape_inplace(char *s)
+{
+    if (!s)
+        return;
+    char *r = s, *w = s;
+    while (*r)
+    {
+        if (strncmp(r, "&nbsp;", 6) == 0) { *w++ = ' '; r += 6; continue; }
+        if (strncmp(r, "&apos;", 6) == 0) { *w++ = '\''; r += 6; continue; }
+        if (strncmp(r, "&amp;", 5) == 0) { *w++ = '&'; r += 5; continue; }
+        if (strncmp(r, "&quot;", 6) == 0) { *w++ = '"'; r += 6; continue; }
+        *w++ = *r++;
+    }
+    *w = '\0';
+}
+
+static int music_contains_ci(const char *hay, const char *needle)
+{
+    if (!hay || !needle || !needle[0])
+        return 0;
+    char h[256], n[64];
+    music_match_norm(hay, h, sizeof(h));
+    music_match_norm(needle, n, sizeof(n));
+    return n[0] && strstr(h, n) != NULL;
+}
+
+/* 用户点名要的变体关键词(如"伴奏/钢琴版/现场"), 点名时放行 */
+static int music_query_wants_variant(const char *title)
+{
+    static const char *kw[] = {"伴奏", "纯音乐", "翻唱", "dj", "live", "现场", "版",
+                               "remix", "串烧", "联唱", "cover", "钢琴", "吉他", "古筝", "清唱", "铃声"};
+    if (!title)
+        return 0;
+    for (size_t i = 0; i < sizeof(kw) / sizeof(kw[0]); i++)
+    {
+        if (music_contains_ci(title, kw[i]))
+            return 1;
+    }
+    return 0;
+}
+
+/* 版本变体/伴奏/串烧/翻唱类结果不是点歌目标(除非用户点名) */
+static int music_name_is_variant_junk(const char *name, const char *query)
+{
+    static const char *junk[] = {
+        "伴奏", "纯音乐", "翻唱", "版", "dj", "remix", "串烧", "联唱", "合集",
+        "mashup", "medley", "钢琴", "吉他", "古筝", "二胡", "琵琶", "八音盒",
+        "清唱", "戏腔", "电音", "女声", "男声", "变调", "升调", "降调",
+        "加速", "减速", "慢速", "片段", "试听", "cover", "live", "现场",
+        "铃声", "剪辑", "混剪"
+    };
+    if (!name)
+        return 0;
+    if (strchr(name, '+') && !(query && strchr(query, '+')))
+        return 1;
+    for (size_t i = 0; i < sizeof(junk) / sizeof(junk[0]); i++)
+    {
+        if (music_contains_ci(name, junk[i]) && !(query && music_contains_ci(query, junk[i])))
+            return 1;
+    }
+    return 0;
+}
+
+/* 歌名需命中: 候选名包含请求歌名(忽略 HTML 实体/空白/大小写) */
+static int music_title_matches(const char *name, const char *want)
+{
+    char n[192], w[128];
+    if (!want || !want[0])
+        return 1;
+    music_match_norm(name, n, sizeof(n));
+    music_match_norm(want, w, sizeof(w));
+    if (!w[0])
+        return 1;
+    if (!n[0])
+        return 0;
+    return strstr(n, w) != NULL;
+}
+
+/* 歌手需命中(仅用户指定歌手时校验; 兼容 "周杰伦\\u0026xx" 这类复合字段) */
+static int music_artist_matches(const char *artist, const char *want)
+{
+    char a[128], w[64];
+    if (!want || !want[0])
+        return 1;
+    music_match_norm(want, w, sizeof(w));
+    if (!w[0])
+        return 1;
+    music_match_norm(artist, a, sizeof(a));
+    if (!a[0])
+        return 0;
+    return strstr(a, w) != NULL;
+}
+
+/* 统一候选校验: 0=接受, 1=拒绝 */
+static int music_candidate_reject(const char *name, const char *artist,
+                                  const char *want_title, const char *want_singer,
+                                  int dur_sec, const char *tag)
+{
+    if (music_name_is_variant_junk(name, want_title))
+    {
+        PLOG_I("MUSIC", "[%s] 跳过变体/伴奏: %s", tag, name ? name : "");
+        return 1;
+    }
+    if (!music_title_matches(name, want_title))
+    {
+        PLOG_I("MUSIC", "[%s] 跳过歌名不符: %s (要 %s)", tag, name ? name : "", want_title);
+        return 1;
+    }
+    if (want_singer && want_singer[0] && !music_artist_matches(artist, want_singer))
+    {
+        PLOG_I("MUSIC", "[%s] 跳过歌手不符: %s - %s (要 %s)", tag,
+               name ? name : "", artist ? artist : "", want_singer);
+        return 1;
+    }
+    if (dur_sec > 0 && dur_sec < 45)
+    {
+        PLOG_I("MUSIC", "[%s] 跳过超短曲目: %s (%ds)", tag, name ? name : "", dur_sec);
+        return 1;
+    }
+    return 0;
+}
+
+/* 泛指词不是具体歌手, 不作为严格匹配条件 */
+static int music_singer_is_generic(const char *singer)
+{
+    static const char *gen[] = {"儿歌", "儿童歌曲", "儿歌多多", "歌曲", "音乐", "宝宝", "未知", "群星", "合集"};
+    if (!singer || !singer[0])
+        return 1;
+    for (size_t i = 0; i < sizeof(gen) / sizeof(gen[0]); i++)
+    {
+        if (strcmp(singer, gen[i]) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* 独家版权歌手: 免费公开源(酷我/网易云/GD)只有改名上传、伴奏、翻唱或片段,
+ * 无完整正版原唱; 只认 QQ 非试听完整音源, 拿不到就明确报版权受限 */
+static int music_singer_is_exclusive(const char *singer)
+{
+    static const char *artists[] = {"周杰伦"};
+    if (!singer || !singer[0])
+        return 0;
+    for (size_t i = 0; i < sizeof(artists) / sizeof(artists[0]); i++)
+    {
+        if (strstr(singer, artists[i]))
+            return 1;
+    }
+    return 0;
+}
+
+static void music_trim_inplace(char *s)
+{
+    if (!s)
+        return;
+    char *p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+        p++;
+    if (p != s)
+        memmove(s, p, strlen(p) + 1);
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n'))
+        s[--n] = '\0';
+    for (int round = 0; round < 3; round++)
+    {
+        if (strncmp(s, "的", strlen("的")) == 0)
+            memmove(s, s + strlen("的"), strlen(s + strlen("的")) + 1);
+        if (s[0] == '-' || s[0] == ' ' || s[0] == '\t')
+            memmove(s, s + 1, strlen(s + 1) + 1);
+        n = strlen(s);
+        if (n >= strlen("的") && strcmp(s + n - strlen("的"), "的") == 0)
+            s[n - strlen("的")] = '\0';
+        while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '-' || s[n - 1] == '\t'))
+            s[--n] = '\0';
+    }
+}
+
+static void music_remove_substr(char *s, const char *sub)
+{
+    size_t sl = sub ? strlen(sub) : 0;
+    if (!sl)
+        return;
+    char *p;
+    while ((p = strstr(s, sub)) != NULL)
+        memmove(p, p + sl, strlen(p + sl) + 1);
+}
+
+/* 从请求中拆出歌名/歌手: 支持 singer 参数, 也兼容 "周杰伦的晴天" / "周杰伦 晴天" */
+static void music_split_request(const char *query, const char *singer_in,
+                                char *title, size_t title_sz,
+                                char *singer, size_t singer_sz)
+{
+    if (!title || title_sz == 0 || !singer || singer_sz == 0)
+        return;
+    title[0] = '\0';
+    singer[0] = '\0';
+    if (query)
+    {
+        snprintf(title, title_sz, "%s", query);
+        music_trim_inplace(title);
+    }
+    if (singer_in && singer_in[0])
+    {
+        snprintf(singer, singer_sz, "%s", singer_in);
+        music_trim_inplace(singer);
+    }
+    if (music_singer_is_generic(singer))
+        singer[0] = '\0';
+    if (!singer[0] && strstr(title, "周杰伦"))
+        snprintf(singer, singer_sz, "周杰伦");
+    if (singer[0])
+    {
+        music_remove_substr(title, singer);
+        music_trim_inplace(title);
+    }
+    if (!title[0] && query)
+        snprintf(title, title_sz, "%s", query);
+}
+
+/* "4分16秒" -> 256 */
+static int parse_cn_interval(const char *s)
+{
+    if (!s || !isdigit((unsigned char)*s))
+        return 0;
+    const char *p = strstr(s, "分");
+    if (p)
+    {
+        int min = atoi(s);
+        int sec = atoi(p + strlen("分"));
+        return min * 60 + sec;
+    }
+    return atoi(s);
+}
+
+static int resolve_via_gdstudio(const char *encoded, const char *want_title, const char *want_singer,
                                 char *found_url, size_t url_sz,
                                 char *found_title, size_t title_sz)
 {
@@ -1206,7 +1657,7 @@ static int resolve_via_gdstudio(const char *encoded, const char *query,
     if (music_http_get_buf(api_url, sbuf, 24576, 8) == 0)
     {
         const char *cursor = sbuf;
-        for (int tries = 0; tries < 4; tries++)
+        for (int tries = 0; tries < 5; tries++)
         {
             const char *obj = strchr(cursor, '{');
             if (!obj)
@@ -1216,11 +1667,21 @@ static int resolve_via_gdstudio(const char *encoded, const char *query,
                 break;
             cursor = end + 1;
 
-            char id[32] = {0}, name[96] = {0}, artist[64] = {0};
+            char id[32] = {0}, name[96] = {0}, artist[64] = {0}, dur_s[24] = {0};
             if (extract_json_num_range(obj, end, "id", id, sizeof(id)) != 0)
                 continue;
             extract_json_str_range(obj, end, "name", name, sizeof(name));
             extract_json_str_range(obj, end, "artist", artist, sizeof(artist));
+            music_html_unescape_inplace(name);
+            music_html_unescape_inplace(artist);
+            int dur_sec = 0;
+            if (extract_json_num_range(obj, end, "duration", dur_s, sizeof(dur_s)) == 0)
+            {
+                int v = atoi(dur_s);
+                dur_sec = v > 10000 ? v / 1000 : v; /* 该接口时长常见为毫秒 */
+            }
+            if (music_candidate_reject(name, artist, want_title, want_singer, dur_sec, "GD音乐台"))
+                continue;
 
             snprintf(api_url, sizeof(api_url),
                      "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=%s&br=128",
@@ -1230,11 +1691,13 @@ static int resolve_via_gdstudio(const char *encoded, const char *query,
                 char raw[1024] = {0};
                 if (extract_json_url(ubuf, raw, sizeof(raw)) == 0)
                 {
+                    if (music_url_ok(raw, dur_sec, "GD音乐台") != 0)
+                        continue;
                     snprintf(found_url, url_sz, "%s", raw);
                     if (artist[0])
-                        snprintf(found_title, title_sz, "%s - %s", name[0] ? name : query, artist);
+                        snprintf(found_title, title_sz, "%s - %s", name[0] ? name : want_title, artist);
                     else
-                        snprintf(found_title, title_sz, "%s", name[0] ? name : query);
+                        snprintf(found_title, title_sz, "%s", name[0] ? name : want_title);
                     PLOG_I("MUSIC", "[GD音乐台] 命中: %s (id=%s)", found_title, id);
                     ok = 0;
                     break;
@@ -1247,7 +1710,7 @@ static int resolve_via_gdstudio(const char *encoded, const char *query,
     return ok;
 }
 
-static int resolve_via_kuwo(const char *encoded, const char *query,
+static int resolve_via_kuwo(const char *encoded, const char *want_title, const char *want_singer,
                             char *found_url, size_t url_sz,
                             char *found_title, size_t title_sz)
 {
@@ -1281,16 +1744,24 @@ static int resolve_via_kuwo(const char *encoded, const char *query,
             if (!item_end)
                 item_end = sbuf + strlen(sbuf);
 
-            char rid[64] = {0}, name[96] = {0}, artist[64] = {0};
+            char rid[64] = {0}, name[96] = {0}, artist[64] = {0}, dur_s[16] = {0};
             extract_single_quoted(item_start, item_end, "MUSICRID", rid, sizeof(rid));
             extract_single_quoted(item_start, item_end, "NAME", name, sizeof(name));
             extract_single_quoted(item_start, item_end, "ARTIST", artist, sizeof(artist));
+            extract_single_quoted(item_start, item_end, "DURATION", dur_s, sizeof(dur_s));
+            music_html_unescape_inplace(name);
+            music_html_unescape_inplace(artist);
             cursor = item_end;
 
             if (!rid[0])
                 continue;
+            int dur_sec = atoi(dur_s);
+            if (music_candidate_reject(name, artist, want_title, want_singer, dur_sec, "酷我"))
+                continue;
 
-            /* 优先 convert_url（直接返回完整 http/https MP3 地址），失败再试 convert_url3 */
+            /* 优先 convert_url（直接返回完整 http/https MP3 地址），失败再试 convert_url3;
+             * convert_url 已给出片段则换下一首, 不必再重复探测 v3(同版本同链接) */
+            int clip_rejected = 0;
             snprintf(api_url, sizeof(api_url),
                      "http://antiserver.kuwo.cn/anti.s?type=convert_url&rid=%s&format=mp3&response=url",
                      rid);
@@ -1302,16 +1773,22 @@ static int resolve_via_kuwo(const char *encoded, const char *query,
                 if ((strncmp(ubuf, "http://", 7) == 0 || strncmp(ubuf, "https://", 8) == 0) &&
                     strstr(ubuf, ".mp3"))
                 {
-                    snprintf(found_url, url_sz, "%s", ubuf);
-                    if (artist[0])
-                        snprintf(found_title, title_sz, "%s - %s", name[0] ? name : query, artist);
-                    else
-                        snprintf(found_title, title_sz, "%s", name[0] ? name : query);
-                    PLOG_I("MUSIC", "[酷我] 命中: %s (%s)", found_title, rid);
-                    ok = 0;
-                    break;
+                    if (music_url_ok(ubuf, dur_sec, "酷我") == 0)
+                    {
+                        snprintf(found_url, url_sz, "%s", ubuf);
+                        if (artist[0])
+                            snprintf(found_title, title_sz, "%s - %s", name[0] ? name : want_title, artist);
+                        else
+                            snprintf(found_title, title_sz, "%s", name[0] ? name : want_title);
+                        PLOG_I("MUSIC", "[酷我] 命中: %s (%s)", found_title, rid);
+                        ok = 0;
+                        break;
+                    }
+                    clip_rejected = 1;
                 }
             }
+            if (clip_rejected)
+                continue;
 
             snprintf(api_url, sizeof(api_url),
                      "http://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=%s&format=mp3&response=url",
@@ -1321,11 +1798,13 @@ static int resolve_via_kuwo(const char *encoded, const char *query,
                 char raw[1024] = {0};
                 if (extract_json_url(ubuf, raw, sizeof(raw)) == 0 && strstr(raw, ".mp3"))
                 {
+                    if (music_url_ok(raw, dur_sec, "酷我v3") != 0)
+                        continue;
                     snprintf(found_url, url_sz, "%s", raw);
                     if (artist[0])
-                        snprintf(found_title, title_sz, "%s - %s", name[0] ? name : query, artist);
+                        snprintf(found_title, title_sz, "%s - %s", name[0] ? name : want_title, artist);
                     else
-                        snprintf(found_title, title_sz, "%s", name[0] ? name : query);
+                        snprintf(found_title, title_sz, "%s", name[0] ? name : want_title);
                     PLOG_I("MUSIC", "[酷我v3] 命中: %s (%s)", found_title, rid);
                     ok = 0;
                     break;
@@ -1338,7 +1817,7 @@ static int resolve_via_kuwo(const char *encoded, const char *query,
     return ok;
 }
 
-static int resolve_via_qijieya_meting(const char *encoded, const char *query,
+static int resolve_via_qijieya_meting(const char *encoded, const char *want_title, const char *want_singer,
                                       char *found_url, size_t url_sz,
                                       char *found_title, size_t title_sz)
 {
@@ -1353,20 +1832,55 @@ static int resolve_via_qijieya_meting(const char *encoded, const char *query,
     if (music_http_get_buf(api_url, sbuf, 24576, 5) == 0)
     {
         const char *songs = strstr(sbuf, "\"songs\":[");
-        if (songs)
+        const char *scan = songs;
+        for (int tries = 0; scan && tries < 3; tries++)
         {
-            const char *obj = strchr(songs, '{');
-            if (obj)
+            /* 每首歌对象结构: ..., "duration":xxx, "artists":[{..."name":xxx}], ..., "mvid":xxx, "name":xxx, ..., "id":xxx */
+            const char *mvid_p = strstr(scan, "\"mvid\"");
+            if (!mvid_p)
+                break;
+            const char *name_p = strstr(mvid_p, "\"name\"");
+            const char *id_p = name_p ? strstr(name_p, "\"id\"") : NULL;
+            if (!name_p || !id_p)
+                break;
+
+            char id[32] = {0}, name[96] = {0}, artist[64] = {0}, dur_s[16] = {0};
+            extract_json_str_range(name_p, id_p, "name", name, sizeof(name));
+            extract_json_num_range(id_p, NULL, "id", id, sizeof(id));
+            const char *dur_p = strstr(scan, "\"duration\"");
+            int dur_sec = 0;
+            if (dur_p && dur_p < mvid_p && extract_json_num_range(dur_p, mvid_p, "duration", dur_s, sizeof(dur_s)) == 0)
+                dur_sec = atoi(dur_s) / 1000;
+            const char *art_seg = NULL;
+            for (const char *p = scan; (p = strstr(p, "\"artists\":[")) != NULL && p < mvid_p; p += 10)
+                art_seg = p;
+            if (art_seg)
             {
-                char id[32] = {0}, name[96] = {0};
-                if (extract_json_num_range(obj, obj + 256, "id", id, sizeof(id)) == 0)
-                {
-                    extract_json_str_range(obj, obj + 256, "name", name, sizeof(name));
-                    snprintf(found_url, url_sz, "https://api.qijieya.cn/meting/?type=url&id=%s", id);
-                    snprintf(found_title, title_sz, "%s", name[0] ? name : query);
-                    PLOG_I("MUSIC", "[祈杰Meting] 命中: %s (id=%s)", found_title, id);
-                    ok = 0;
-                }
+                const char *fb = strchr(art_seg, '{');
+                if (fb && fb < mvid_p)
+                    extract_json_str_range(fb, mvid_p, "name", artist, sizeof(artist));
+            }
+            music_html_unescape_inplace(name);
+            music_html_unescape_inplace(artist);
+            scan = id_p + 4;
+
+            if (!id[0] || !name[0])
+                continue;
+            if (music_candidate_reject(name, artist, want_title, want_singer, dur_sec, "祈杰Meting"))
+                continue;
+
+            snprintf(api_url, sizeof(api_url),
+                     "https://api.qijieya.cn/meting/?type=url&id=%s", id);
+            if (music_url_ok(api_url, dur_sec, "祈杰Meting") == 0)
+            {
+                snprintf(found_url, url_sz, "%s", api_url);
+                if (artist[0])
+                    snprintf(found_title, title_sz, "%s - %s", name, artist);
+                else
+                    snprintf(found_title, title_sz, "%s", name);
+                PLOG_I("MUSIC", "[祈杰Meting] 命中: %s (id=%s)", found_title, id);
+                ok = 0;
+                break;
             }
         }
     }
@@ -1374,7 +1888,7 @@ static int resolve_via_qijieya_meting(const char *encoded, const char *query,
     return ok;
 }
 
-static int resolve_via_vkeys_qq(const char *encoded, const char *query,
+static int resolve_via_vkeys_qq(const char *encoded, const char *want_title, const char *want_singer,
                                 char *found_url, size_t url_sz,
                                 char *found_title, size_t title_sz)
 {
@@ -1389,47 +1903,94 @@ static int resolve_via_vkeys_qq(const char *encoded, const char *query,
     if (music_http_get_buf(api_url, ubuf, 4096, 5) == 0)
     {
         char raw[1024] = {0}, name[96] = {0}, singer[64] = {0};
-        if (extract_json_url(ubuf, raw, sizeof(raw)) == 0)
+        char quality[32] = {0}, interval[32] = {0};
+        extract_json_str_range(ubuf, NULL, "quality", quality, sizeof(quality));
+        extract_json_str_range(ubuf, NULL, "interval", interval, sizeof(interval));
+        extract_json_str_range(ubuf, NULL, "song", name, sizeof(name));
+        extract_json_str_range(ubuf, NULL, "singer", singer, sizeof(singer));
+        music_html_unescape_inplace(name);
+        music_html_unescape_inplace(singer);
+        int dur_sec = parse_cn_interval(interval);
+        if (strstr(quality, "试听"))
         {
-            extract_json_str_range(ubuf, NULL, "song", name, sizeof(name));
-            extract_json_str_range(ubuf, NULL, "singer", singer, sizeof(singer));
-            snprintf(found_url, url_sz, "%s", raw);
-            if (singer[0])
-                snprintf(found_title, title_sz, "%s - %s", name[0] ? name : query, singer);
-            else
-                snprintf(found_title, title_sz, "%s", name[0] ? name : query);
-            PLOG_I("MUSIC", "[落月QQ兜底] 命中: %s", found_title);
-            ok = 0;
+            PLOG_I("MUSIC", "[落月QQ] 仅返回试听音质, 跳过: %s - %s", name, singer);
+        }
+        else if (music_candidate_reject(name, singer, want_title, want_singer, dur_sec, "落月QQ"))
+        {
+            /* 日志已在校验内记录 */
+        }
+        else if (extract_json_url(ubuf, raw, sizeof(raw)) == 0)
+        {
+            if (music_url_ok(raw, dur_sec, "落月QQ") == 0)
+            {
+                snprintf(found_url, url_sz, "%s", raw);
+                if (singer[0])
+                    snprintf(found_title, title_sz, "%s - %s", name[0] ? name : want_title, singer);
+                else
+                    snprintf(found_title, title_sz, "%s", name[0] ? name : want_title);
+                PLOG_I("MUSIC", "[落月QQ兜底] 命中: %s", found_title);
+                ok = 0;
+            }
         }
     }
     free(ubuf);
     return ok;
 }
 
-int platform_music_play_song(const char *query, char *out_title, size_t out_title_sz)
+/* 返回值: 0 成功起播; -2 未找到匹配歌曲; -3 版权受限(无完整正版原唱); -1 内部错误 */
+int platform_music_play_song(const char *query, const char *singer_in, char *out_title, size_t out_title_sz)
 {
     if (!query || !query[0])
         return -1;
     if (mp_api_resolve() != 0)
         return -1;
 
+    char want_title[128] = {0};
+    char want_singer[64] = {0};
+    music_split_request(query, singer_in, want_title, sizeof(want_title), want_singer, sizeof(want_singer));
+
     /* 停掉上一首 */
     platform_music_stop();
 
-    char encoded[384];
-    url_encode_utf8(query, encoded, sizeof(encoded));
+    char search_term[256];
+    if (want_singer[0])
+        snprintf(search_term, sizeof(search_term), "%s %s", want_singer, want_title);
+    else
+        snprintf(search_term, sizeof(search_term), "%s", want_title);
+    char encoded[1024];
+    url_encode_utf8(search_term, encoded, sizeof(encoded));
 
     char found_url[1024] = {0};
     char found_title[128] = {0};
+    int exclusive = want_singer[0] && music_singer_is_exclusive(want_singer) &&
+                    !music_query_wants_variant(want_title);
 
-    /* 国内四源极速顺序: 1. 酷我(300ms国内秒搜) -> 2. 祈杰Meting(国内网易云VIP) -> 3. GD音乐台 -> 4. 落月QQ兜底 */
-    if (resolve_via_kuwo(encoded, query, found_url, sizeof(found_url), found_title, sizeof(found_title)) != 0 &&
-        resolve_via_qijieya_meting(encoded, query, found_url, sizeof(found_url), found_title, sizeof(found_title)) != 0 &&
-        resolve_via_gdstudio(encoded, query, found_url, sizeof(found_url), found_title, sizeof(found_title)) != 0 &&
-        resolve_via_vkeys_qq(encoded, query, found_url, sizeof(found_url), found_title, sizeof(found_title)) != 0)
+    if (exclusive)
     {
-        PLOG_W("MUSIC", "四源均未解析到可用MP3直链: %s", query);
-        return -1;
+        /* 独家版权歌手: 酷我/网易云只有改名上传、伴奏、翻唱与片段, 只认 QQ 非试听完整音源 */
+        PLOG_I("MUSIC", "独家版权歌手 '%s', 跳过酷我/网易云, 仅检查 QQ 完整音源", want_singer);
+        if (resolve_via_vkeys_qq(encoded, want_title, want_singer, found_url, sizeof(found_url),
+                                 found_title, sizeof(found_title)) != 0)
+        {
+            PLOG_W("MUSIC", "版权受限: '%s' - '%s' 免费源无完整原唱", want_title, want_singer);
+            if (out_title && out_title_sz > 0)
+                snprintf(out_title, out_title_sz, "%s - %s", want_title, want_singer);
+            return -3;
+        }
+    }
+    else
+    {
+        /* 国内四源顺序: 1. 酷我 -> 2. 祈杰Meting(网易云) -> 3. GD音乐台(网易云) -> 4. 落月QQ */
+        if (resolve_via_kuwo(encoded, want_title, want_singer, found_url, sizeof(found_url), found_title, sizeof(found_title)) != 0 &&
+            resolve_via_qijieya_meting(encoded, want_title, want_singer, found_url, sizeof(found_url), found_title, sizeof(found_title)) != 0 &&
+            resolve_via_gdstudio(encoded, want_title, want_singer, found_url, sizeof(found_url), found_title, sizeof(found_title)) != 0 &&
+            resolve_via_vkeys_qq(encoded, want_title, want_singer, found_url, sizeof(found_url), found_title, sizeof(found_title)) != 0)
+        {
+            PLOG_W("MUSIC", "四源均未找到匹配歌曲: '%s' - '%s'", want_title, want_singer);
+            if (out_title && out_title_sz > 0)
+                snprintf(out_title, out_title_sz, "%s", want_title);
+            return -2;
+        }
     }
 
     if (out_title && out_title_sz > 0)

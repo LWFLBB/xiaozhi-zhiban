@@ -599,6 +599,24 @@ void api_server_check_commands(void)
         extern void use_limit_play_prompt(void);
         use_limit_play_prompt();
     }
+    else if (strcmp(cmd, "play_song") == 0)
+    {
+        /* 调试入口: 与 MCP self.music.play_song 同链路, 便于真机验证点歌解析 */
+        char song[128] = {0};
+        char singer[64] = {0};
+        if (parse_json_str(buf, "song", song, sizeof(song)) == 0 && song[0])
+        {
+            parse_json_str(buf, "singer", singer, sizeof(singer));
+            char title[128] = {0};
+            extern int platform_music_play_song(const char *query, const char *singer, char *out_title, size_t out_title_sz);
+            int rc = platform_music_play_song(song, singer, title, sizeof(title));
+            PLOG_I(TAG, "play_song '%s' singer='%s' -> rc=%d title='%s'", song, singer, rc, title);
+        }
+        else
+        {
+            PLOG_W(TAG, "play_song 缺少 song 参数");
+        }
+    }
     else if (strcmp(cmd, "alarm_ring") == 0)
     {
         PLOG_I(TAG, "收到闹钟响铃指令");
