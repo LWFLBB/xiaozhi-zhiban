@@ -3484,7 +3484,9 @@ int main(int argc, char *argv[])
         /* 处理各类挂起事件 */
         if (app->pending_key_exit)
         {
-            platform_music_stop();
+            /* 返回键：本地音乐暂停并保留进度（不抹掉续播点），由 launcher 负责界面返回 */
+            extern int platform_music_pause(void);
+            platform_music_pause();
             platform_radio_stop();
         }
         process_pending_wakeup(app);
