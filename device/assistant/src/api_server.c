@@ -649,6 +649,47 @@ void api_server_check_commands(void)
             platform_music_play_local_from(lpath, start_ms);
         }
     }
+    else if (strcmp(cmd, "story_fetch") == 0)
+    {
+        char surl[768] = {0};
+        int sseq = 0;
+        FILE *sf = fopen("/tmp/story_req.txt", "r");
+        if (sf) {
+            if (fgets(surl, sizeof(surl), sf)) {
+                char *nl = strpbrk(surl, "\r\n");
+                if (nl) *nl = '\0';
+            }
+            char lseq[32] = {0};
+            if (fgets(lseq, sizeof(lseq), sf)) sseq = atoi(lseq);
+            fclose(sf);
+            unlink("/tmp/story_req.txt");
+        }
+        if (surl[0]) {
+            extern int platform_story_fetch_rss(const char *url, unsigned int seq);
+            platform_story_fetch_rss(surl, (unsigned int)(sseq > 0 ? sseq : 0));
+        }
+    }
+    else if (strcmp(cmd, "story_play") == 0)
+    {
+        char surl[768] = {0};
+        int start_ms = 0, sseq = 0;
+        FILE *sf = fopen("/tmp/story_play_req.txt", "r");
+        if (sf) {
+            if (fgets(surl, sizeof(surl), sf)) {
+                char *nl = strpbrk(surl, "\r\n");
+                if (nl) *nl = '\0';
+            }
+            char lstart[32] = {0}, lseq[32] = {0};
+            if (fgets(lstart, sizeof(lstart), sf)) start_ms = atoi(lstart);
+            if (fgets(lseq, sizeof(lseq), sf)) sseq = atoi(lseq);
+            fclose(sf);
+            unlink("/tmp/story_play_req.txt");
+        }
+        if (surl[0]) {
+            extern int platform_story_play_url(const char *url, int start_ms, unsigned int seq);
+            platform_story_play_url(surl, start_ms, (unsigned int)(sseq > 0 ? sseq : 0));
+        }
+    }
     else if (strcmp(cmd, "radio_play") == 0)
     {
         char rurl[512] = {0};

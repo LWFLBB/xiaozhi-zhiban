@@ -648,6 +648,8 @@ typedef struct
     int check_abort;
     uint32_t gen;
     size_t total_written;
+    const char *user_agent;
+    size_t max_bytes;
 } mhttp_sink_t;
 
 static int mhttp_fetch_internal(const char *start_url, mhttp_sink_t *sink, int timeout_sec)
@@ -671,14 +673,17 @@ static int mhttp_fetch_internal(const char *start_url, mhttp_sink_t *sink, int t
             return -1;
         }
 
+        const char *ua = (sink->user_agent && sink->user_agent[0])
+                             ? sink->user_agent
+                             : "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36";
         char req[1280];
         int rlen = snprintf(req, sizeof(req),
                             "GET %s HTTP/1.1\r\n"
                             "Host: %s\r\n"
-                            "User-Agent: Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36\r\n"
+                            "User-Agent: %s\r\n"
                             "Accept: */*\r\n"
                             "Connection: close\r\n\r\n",
-                            path, host);
+                            path, host, ua);
         if (rlen <= 0 || mhttp_write_all(conn, req, (size_t)rlen) != 0)
         {
             mhttp_close(conn);
@@ -819,6 +824,8 @@ static int mhttp_fetch_internal(const char *start_url, mhttp_sink_t *sink, int t
                     return -1;
                 }
                 sink->total_written += (size_t)n;
+                if (sink->max_bytes > 0 && sink->total_written >= sink->max_bytes)
+                    break;
             }
         }
         else
@@ -3104,4 +3111,157 @@ void platform_power_reboot(void)
 {
     /* 原生无重启动画链（03 §8.3 仅关机有）；system("reboot") 即等价路径 */
     system("reboot");
+}
+
+/* ==================== 在线儿童故事 RSS 拉取与音频播放 ==================== */
+typedef struct {
+    char url[768];
+    int start_ms;
+    unsigned int seq;
+} story_task_ctx_t;
+
+static volatile unsigned int g_story_fetch_seq = 0;
+
+static void story_write_status(const char *path, unsigned int seq, const char *state)
+{
+    char tmp[128];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "{\"seq\":%u,\"state\":\"%s\"}\n", seq, state);
+    fclose(f);
+    rename(tmp, path);
+}
+
+static void *story_fetch_thread(void *arg)
+{
+    story_task_ctx_t *ctx = (story_task_ctx_t *)arg;
+    if (!ctx) return NULL;
+
+    FILE *fp = fopen("/tmp/story_feed.xml.tmp", "wb");
+    if (!fp) {
+        if (ctx->seq == g_story_fetch_seq)
+            story_write_status("/tmp/story_feed_status.json", ctx->seq, "error");
+        free(ctx);
+        return NULL;
+    }
+    setvbuf(fp, NULL, _IOFBF, 32768);
+    mhttp_sink_t sink = {file_sink_write, fp, 0, 0, 0, "AppleCoreMedia/1.0", 131072};
+    int rc = mhttp_fetch_internal(ctx->url, &sink, 12);
+    fclose(fp);
+
+    if (ctx->seq != g_story_fetch_seq) {
+        unlink("/tmp/story_feed.xml.tmp");
+        free(ctx);
+        return NULL;
+    }
+
+    if (sink.total_written >= 256 && (rc == 0 || sink.total_written >= 131072)) {
+        rename("/tmp/story_feed.xml.tmp", "/tmp/story_feed.xml");
+        story_write_status("/tmp/story_feed_status.json", ctx->seq, "ok");
+        PLOG_I("STORY", "RSS 拉取成功: %zu bytes (seq=%u)", sink.total_written, ctx->seq);
+    } else {
+        unlink("/tmp/story_feed.xml.tmp");
+        story_write_status("/tmp/story_feed_status.json", ctx->seq, "error");
+        PLOG_W("STORY", "RSS 拉取失败 rc=%d bytes=%zu", rc, sink.total_written);
+    }
+    free(ctx);
+    return NULL;
+}
+
+int platform_story_fetch_rss(const char *url, unsigned int seq)
+{
+    if (!url || !url[0]) return -1;
+    g_story_fetch_seq = seq;
+    story_write_status("/tmp/story_feed_status.json", seq, "fetching");
+
+    story_task_ctx_t *ctx = (story_task_ctx_t *)calloc(1, sizeof(story_task_ctx_t));
+    if (!ctx) return -1;
+    snprintf(ctx->url, sizeof(ctx->url), "%s", url);
+    ctx->seq = seq;
+
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 48 * 1024);
+    if (pthread_create(&tid, &attr, story_fetch_thread, ctx) != 0) {
+        pthread_attr_destroy(&attr);
+        free(ctx);
+        story_write_status("/tmp/story_feed_status.json", seq, "error");
+        return -1;
+    }
+    pthread_attr_destroy(&attr);
+    return 0;
+}
+
+static void *story_play_thread(void *arg)
+{
+    story_task_ctx_t *ctx = (story_task_ctx_t *)arg;
+    if (!ctx) return NULL;
+    uint32_t my_gen = g_music_gen;
+
+    const char *ext = ".mp3";
+    if (strstr(ctx->url, ".m4a") || strstr(ctx->url, ".aac")) ext = ".m4a";
+    char story_path[64];
+    snprintf(story_path, sizeof(story_path), "/mnt/udisk/zb_story%s", ext);
+
+    FILE *fp = fopen(story_path, "wb");
+    if (!fp) {
+        story_write_status("/tmp/story_dl_status.json", ctx->seq, "error");
+        free(ctx);
+        return NULL;
+    }
+    setvbuf(fp, NULL, _IOFBF, 65536);
+    mhttp_sink_t sink = {file_sink_write, fp, 1, my_gen, 0, "AppleCoreMedia/1.0", 0};
+    int rc = mhttp_fetch_internal(ctx->url, &sink, 20);
+    fclose(fp);
+
+    if (g_music_stop_req || my_gen != g_music_gen) {
+        unlink(story_path);
+        free(ctx);
+        return NULL;
+    }
+    if (rc != 0 || sink.total_written < 16384) {
+        unlink(story_path);
+        story_write_status("/tmp/story_dl_status.json", ctx->seq, "error");
+        PLOG_W("STORY", "音频下载失败 rc=%d bytes=%zu", rc, sink.total_written);
+        free(ctx);
+        return NULL;
+    }
+
+    story_write_status("/tmp/story_dl_status.json", ctx->seq, "ok");
+    PLOG_I("STORY", "音频下载完成: %s (%zu bytes, start=%d)", story_path, sink.total_written, ctx->start_ms);
+    platform_music_play_local_from(story_path, ctx->start_ms);
+    free(ctx);
+    return NULL;
+}
+
+int platform_story_play_url(const char *url, int start_ms, unsigned int seq)
+{
+    if (!url || !url[0]) return -1;
+    g_music_gen++;
+    g_music_stop_req = 0;
+    platform_music_stop();
+    story_write_status("/tmp/story_dl_status.json", seq, "downloading");
+
+    story_task_ctx_t *ctx = (story_task_ctx_t *)calloc(1, sizeof(story_task_ctx_t));
+    if (!ctx) return -1;
+    snprintf(ctx->url, sizeof(ctx->url), "%s", url);
+    ctx->start_ms = start_ms > 0 ? start_ms : 0;
+    ctx->seq = seq;
+
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 48 * 1024);
+    if (pthread_create(&tid, &attr, story_play_thread, ctx) != 0) {
+        pthread_attr_destroy(&attr);
+        free(ctx);
+        story_write_status("/tmp/story_dl_status.json", seq, "error");
+        return -1;
+    }
+    pthread_attr_destroy(&attr);
+    return 0;
 }
