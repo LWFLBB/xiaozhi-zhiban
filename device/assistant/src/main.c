@@ -59,6 +59,7 @@
 #include "audio_recorder.h"
 #include "mcp_handler.h"
 #include "api_server.h"
+extern void platform_radio_stop(void);
 #include "app_context.h"
 
 /* 解决某些工具链缺少 __nan 链接符号的问题 */
@@ -960,6 +961,7 @@ static void on_wakeup_event(int wakeup_type, void *user_data)
 
     PLOG_I("WAKEUP", "检测到唤醒! type=%d", wakeup_type);
     platform_music_stop();
+    platform_radio_stop();
     app->pending_wakeup = 1;
     app->pending_wakeup_type = wakeup_type;
 
@@ -3481,14 +3483,20 @@ int main(int argc, char *argv[])
 
         /* 处理各类挂起事件 */
         if (app->pending_key_exit)
+        {
             platform_music_stop();
+            platform_radio_stop();
+        }
         process_pending_wakeup(app);
         process_pending_key(app, &app->pending_key_exit, "BACK键退出", "user_key_exit");
         if (app->pending_key_home)
         {
             app->pending_key_home = 0;
             if (state_machine_get_state(&app->sm) == kStateIdle)
+            {
                 platform_music_stop();
+                platform_radio_stop();
+            }
             else
                 PLOG_D("KEY", "对话中忽略 HOME(○) 键，仅保留 BACK(◁) 键退出");
         }
@@ -3613,6 +3621,7 @@ int main(int argc, char *argv[])
             app->pending_api_wakeup = 0;
             /* 学习投屏/工作台唤醒前先停音乐，与语音唤醒(on_wakeup_event)一致，避免双声叠播 */
             platform_music_stop();
+            platform_radio_stop();
             FILE *pf = fopen("/tmp/study_prompt.txt", "r");
             if (pf)
             {

@@ -75,6 +75,7 @@ typedef void *(*mp_open_fn)(void);
 typedef int (*mp_handle_fn)(void *);
 typedef int (*mp_set_file_fn)(void *, const char *);
 typedef int (*mp_time_fn)(void *);
+typedef int (*mp_seek_fn)(void *, int);
 
 /* 提示音播放中标志: 起播成功置位, 播完线程清零, use_limit 据此
  * 在播放期+播后冷却窗内静默拦截唤醒(提示音人声被 ASR 误判自我触发) */
@@ -92,6 +93,7 @@ static mp_set_file_fn s_f_set;
 static mp_handle_fn s_f_play, s_f_stop, s_f_close;
 static mp_handle_fn s_f_pause, s_f_resume;
 static mp_time_fn s_f_cur, s_f_total;
+static mp_seek_fn s_f_seek;
 
 static int mp_api_resolve(void)
 {
@@ -112,6 +114,7 @@ static int mp_api_resolve(void)
     s_f_resume = (mp_handle_fn)dlsym(s_mp_lib, "mp_resume");
     s_f_cur = (mp_time_fn)dlsym(s_mp_lib, "mp_get_cur_time");
     s_f_total = (mp_time_fn)dlsym(s_mp_lib, "mp_get_total_time");
+    s_f_seek = (mp_seek_fn)dlsym(s_mp_lib, "mp_seek");
     /* mp_get_total_time 已不用: 该值对 16kHz 单声道 mp3 偏短(4.0s 报 3.5s),
      * 详见 media_play_thread 停滞检测注释 */
     if (!s_f_open || !s_f_set || !s_f_play || !s_f_stop || !s_f_close)
@@ -366,6 +369,7 @@ static void *alarm_ring_thread(void *arg)
 int platform_alarm_start(void)
 {
     platform_music_stop();
+    platform_radio_stop();
     g_music_stop_req = 0;
     uint32_t gen = ++g_music_gen;
     pthread_t tid;
@@ -385,6 +389,7 @@ int platform_alarm_start(void)
 void platform_alarm_stop(void)
 {
     platform_music_stop();
+    platform_radio_stop();
 }
 
 static void url_encode_utf8(const char *src, char *dst, size_t dst_sz)
@@ -1951,6 +1956,7 @@ int platform_music_play_song(const char *query, const char *singer_in, char *out
 
     /* 停掉上一首 */
     platform_music_stop();
+    platform_radio_stop();
 
     char search_term[256];
     if (want_singer[0])
@@ -2095,6 +2101,7 @@ static int find_prev_audio_in_dir(const char *cur_path, char *prev_path, size_t 
 
 typedef struct {
     uint32_t gen;
+    int start_ms;
     char path[384];
 } local_music_ctx_t;
 
@@ -2140,6 +2147,7 @@ static void *local_music_thread(void *arg)
     char cur_path[384];
     snprintf(cur_path, sizeof(cur_path), "%s", ctx->path);
     uint32_t gen = ctx->gen;
+    int start_ms = ctx->start_ms;
     free(ctx);
 
     for (int track = 0; track < 100 && !g_music_stop_req && gen == g_music_gen; track++) {
@@ -2159,6 +2167,13 @@ static void *local_music_thread(void *arg)
                     g_local_resume_req = 0;
                     g_local_cur_ms = 0;
                     g_local_total_ms = 0;
+                    if (start_ms > 0 && s_f_seek) {
+                        usleep(250 * 1000);
+                        s_f_seek(mp, start_ms);
+                        g_local_cur_ms = start_ms;
+                        PLOG_I("MUSIC", "续播定位: %s @ %dms", cur_path, start_ms);
+                    }
+                    start_ms = 0;
                     if (s_f_total) {
                         int tot = s_f_total(mp);
                         if (tot > 0) g_local_total_ms = (tot < 1200) ? tot * 1000 : tot;
@@ -2257,7 +2272,7 @@ static void *local_music_thread(void *arg)
     return NULL;
 }
 
-int platform_music_play_local(const char *path)
+int platform_music_play_local_from(const char *path, int start_ms)
 {
     if (!path || !path[0]) return -1;
     if (strncmp(path, "/mnt/card/", 10) != 0 &&
@@ -2269,11 +2284,13 @@ int platform_music_play_local(const char *path)
     if (mp_api_resolve() != 0) return -1;
 
     platform_music_stop();
+    platform_radio_stop();
     local_music_ctx_t *ctx = (local_music_ctx_t *)malloc(sizeof(*ctx));
     if (!ctx) return -1;
     g_music_stop_req = 0;
     g_music_playing = 1;
     ctx->gen = ++g_music_gen;
+    ctx->start_ms = (start_ms > 0) ? start_ms : 0;
     snprintf(ctx->path, sizeof(ctx->path), "%s", path);
 
     pthread_t tid;
@@ -2289,6 +2306,11 @@ int platform_music_play_local(const char *path)
     }
     pthread_attr_destroy(&attr);
     return 0;
+}
+
+int platform_music_play_local(const char *path)
+{
+    return platform_music_play_local_from(path, 0);
 }
 
 int platform_music_pause(void)
@@ -2397,6 +2419,207 @@ int platform_music_play_local_prev(char *out_name, size_t out_sz)
     const char *sl = strrchr(prev_path, '/');
     if (out_name && out_sz) snprintf(out_name, out_sz, "%s", sl ? (sl + 1) : prev_path);
     return platform_music_play_local(prev_path);
+}
+
+
+/* ---- 网络电台流（smart_player live:// 通道） ----
+ * libsmart_player_api.so ABI（反汇编确认，无 handle，函数内部走 send_service_cmd）:
+ *   splayer_open() -> int (start_service("smart_player"))
+ *   splayer_set_file(url) -> int   (r0=url，长度含'\0'<=1024)
+ *   splayer_play() / splayer_stop() / splayer_close() -> int
+ *   splayer_set_volume(vol) -> int
+ * smart_player 原生 URL 校验支持 live://http:// 与 live://https:// 直播流。
+ */
+typedef int (*sp_void_fn)(void);
+typedef int (*sp_str_fn)(const char *);
+typedef int (*sp_int_fn)(int);
+
+static void *s_sp_lib = NULL;
+static sp_str_fn s_sp_set_file = NULL;
+static sp_void_fn s_sp_open = NULL, s_sp_play = NULL, s_sp_stop = NULL, s_sp_close = NULL;
+static sp_int_fn s_sp_vol = NULL;
+
+static volatile int g_radio_playing = 0;
+static volatile int g_radio_stop_req = 0;
+static volatile uint32_t g_radio_gen = 0;
+static pthread_mutex_t g_radio_mutex = PTHREAD_MUTEX_INITIALIZER;
+static char g_radio_url[512] = {0};
+static char g_radio_name[96] = {0};
+
+static int radio_api_resolve(void)
+{
+    if (s_sp_set_file)
+        return 0;
+    s_sp_lib = dlopen("libsmart_player_api.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!s_sp_lib)
+    {
+        PLOG_W("RADIO", "libsmart_player_api.so 加载失败: %s", dlerror());
+        return -1;
+    }
+    s_sp_open = (sp_void_fn)dlsym(s_sp_lib, "splayer_open");
+    s_sp_set_file = (sp_str_fn)dlsym(s_sp_lib, "splayer_set_file");
+    s_sp_play = (sp_void_fn)dlsym(s_sp_lib, "splayer_play");
+    s_sp_stop = (sp_void_fn)dlsym(s_sp_lib, "splayer_stop");
+    s_sp_close = (sp_void_fn)dlsym(s_sp_lib, "splayer_close");
+    s_sp_vol = (sp_int_fn)dlsym(s_sp_lib, "splayer_set_volume");
+    if (!s_sp_open || !s_sp_set_file || !s_sp_play || !s_sp_stop || !s_sp_close)
+    {
+        PLOG_W("RADIO", "smart_player API 符号缺失");
+        s_sp_set_file = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+static void radio_json_escape(const char *src, char *dst, size_t dst_sz)
+{
+    size_t j = 0;
+    for (size_t i = 0; src && src[i] && j + 2 < dst_sz; i++)
+    {
+        char c = src[i];
+        if (c == '"' || c == '\\')
+        {
+            if (j + 3 >= dst_sz) break;
+            dst[j++] = '\\';
+        }
+        if (c == '\n' || c == '\r') c = ' ';
+        dst[j++] = c;
+    }
+    dst[j] = '\0';
+}
+
+static void radio_write_status(const char *state, int playing)
+{
+    char esc[1024];
+    radio_json_escape(g_radio_url, esc, sizeof(esc));
+    FILE *f = fopen("/tmp/radio_status.json.tmp", "w");
+    if (!f) return;
+    fprintf(f, "{\"playing\":%s,\"state\":\"%s\",\"url\":\"%s\"}\n",
+            playing ? "true" : "false", state ? state : "stopped", esc);
+    fclose(f);
+    rename("/tmp/radio_status.json.tmp", "/tmp/radio_status.json");
+}
+
+void platform_radio_stop(void)
+{
+    g_radio_stop_req = 1;
+    g_radio_playing = 0;
+    g_radio_gen++;
+    /* 串行等待正在收尾的拉流线程退出（thread 全程持有 g_radio_mutex），
+     * 避免旧线程稍后 splayer_stop/close 误杀新起的电台 */
+    pthread_mutex_lock(&g_radio_mutex);
+    pthread_mutex_unlock(&g_radio_mutex);
+    radio_write_status("stopped", 0);
+}
+
+int platform_radio_is_playing(void)
+{
+    return g_radio_playing;
+}
+
+static void *radio_stream_thread(void *arg)
+{
+    uint32_t gen = (uint32_t)(uintptr_t)arg;
+    char url[512];
+    /* 全程持有 g_radio_mutex：所有 smart_player 调用串行，切台/停止时由
+     * platform_radio_stop 等待旧线程收尾后再启动新流 */
+    pthread_mutex_lock(&g_radio_mutex);
+    snprintf(url, sizeof(url), "%s", g_radio_url);
+    if (gen != g_radio_gen || g_radio_stop_req) {
+        pthread_mutex_unlock(&g_radio_mutex);
+        return NULL;
+    }
+
+    if (radio_api_resolve() != 0) {
+        g_radio_playing = 0;
+        pthread_mutex_unlock(&g_radio_mutex);
+        radio_write_status("error", 0);
+        return NULL;
+    }
+    char live_url[560];
+    snprintf(live_url, sizeof(live_url), "live://%s", url);
+    PLOG_I("RADIO", "开始拉流: %s", live_url);
+
+    int rc = s_sp_open();
+    if (rc < 0) {
+        PLOG_W("RADIO", "splayer_open 失败 rc=%d", rc);
+        g_radio_playing = 0;
+        pthread_mutex_unlock(&g_radio_mutex);
+        radio_write_status("error", 0);
+        return NULL;
+    }
+    rc = s_sp_set_file(live_url);
+    if (rc < 0) {
+        PLOG_W("RADIO", "splayer_set_file 失败 rc=%d url=%s", rc, live_url);
+        s_sp_close();
+        g_radio_playing = 0;
+        pthread_mutex_unlock(&g_radio_mutex);
+        radio_write_status("error", 0);
+        return NULL;
+    }
+    rc = s_sp_play();
+    if (rc < 0) {
+        PLOG_W("RADIO", "splayer_play 失败 rc=%d", rc);
+        s_sp_stop();
+        s_sp_close();
+        g_radio_playing = 0;
+        pthread_mutex_unlock(&g_radio_mutex);
+        radio_write_status("error", 0);
+        return NULL;
+    }
+    if (gen == g_radio_gen && !g_radio_stop_req)
+    {
+        g_radio_playing = 1;
+        radio_write_status("playing", 1);
+        PLOG_I("RADIO", "电台起播: %s", g_radio_name);
+    }
+
+    while (!g_radio_stop_req && gen == g_radio_gen)
+        usleep(80 * 1000);
+
+    s_sp_stop();
+    s_sp_close();
+    int current = (gen == g_radio_gen);
+    g_radio_playing = 0;
+    pthread_mutex_unlock(&g_radio_mutex);
+    if (current)
+        radio_write_status("stopped", 0);
+    PLOG_I("RADIO", "电台停止: %s", g_radio_name);
+    return NULL;
+}
+
+int platform_radio_play(const char *url)
+{
+    if (!url || (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0))
+        return -1;
+    /* 抢占：停掉本地/在线音乐与上一路电台 */
+    platform_music_stop();
+    platform_radio_stop();
+    if (radio_api_resolve() != 0)
+    {
+        radio_write_status("error", 0);
+        return -1;
+    }
+    pthread_mutex_lock(&g_radio_mutex);
+    snprintf(g_radio_url, sizeof(g_radio_url), "%s", url);
+    g_radio_stop_req = 0;
+    uint32_t gen = ++g_radio_gen;
+    pthread_mutex_unlock(&g_radio_mutex);
+    radio_write_status("buffering", 0);
+
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 48 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&tid, &attr, radio_stream_thread, (void *)(uintptr_t)gen) != 0)
+    {
+        pthread_attr_destroy(&attr);
+        radio_write_status("error", 0);
+        return -1;
+    }
+    pthread_attr_destroy(&attr);
+    return 0;
 }
 
 /* ---- 优雅关机 ---- */

@@ -632,19 +632,40 @@ void api_server_check_commands(void)
     else if (strcmp(cmd, "play_local") == 0)
     {
         char lpath[384] = {0};
+        int start_ms = 0;
         FILE *lf = fopen("/tmp/local_music_req.txt", "r");
         if (lf) {
             if (fgets(lpath, sizeof(lpath), lf)) {
                 char *nl = strpbrk(lpath, "\r\n");
                 if (nl) *nl = '\0';
             }
+            char lstart[32] = {0};
+            if (fgets(lstart, sizeof(lstart), lf)) start_ms = atoi(lstart);
             fclose(lf);
             unlink("/tmp/local_music_req.txt");
         }
         if (lpath[0]) {
-            extern int platform_music_play_local(const char *path);
-            platform_music_play_local(lpath);
+            extern int platform_music_play_local_from(const char *path, int start_ms);
+            platform_music_play_local_from(lpath, start_ms);
         }
+    }
+    else if (strcmp(cmd, "radio_play") == 0)
+    {
+        char rurl[512] = {0};
+        char rname[96] = {0};
+        if (parse_json_str(buf, "url", rurl, sizeof(rurl)) == 0 && rurl[0]) {
+            parse_json_str(buf, "name", rname, sizeof(rname));
+            extern int platform_radio_play(const char *url);
+            int rc = platform_radio_play(rurl);
+            PLOG_I(TAG, "radio_play '%s' -> rc=%d", rname, rc);
+        } else {
+            PLOG_W(TAG, "radio_play 缺少 url");
+        }
+    }
+    else if (strcmp(cmd, "radio_stop") == 0)
+    {
+        extern void platform_radio_stop(void);
+        platform_radio_stop();
     }
     else if (strcmp(cmd, "stop_music") == 0)
     {

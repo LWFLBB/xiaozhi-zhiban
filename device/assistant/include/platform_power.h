@@ -77,6 +77,11 @@ int platform_media_is_playing(void);
 int platform_music_play_song(const char *query, const char *singer, char *out_title, size_t out_title_sz);
 
 /**
+ * @brief 播放本地音频并从指定毫秒续播（0=从头）
+ */
+int platform_music_play_local_from(const char *path, int start_ms);
+
+/**
  * @brief 立即停止当前正在播放的音乐
  */
 void platform_music_stop(void);
@@ -95,6 +100,24 @@ int platform_alarm_start(void);
  * @brief 立即停止闹钟响铃
  */
 void platform_alarm_stop(void);
+
+
+/**
+ * @brief 播放网络电台流（smart_player live:// 通道，后台异步）
+ * @param url 电台流地址（http:// 开头）
+ * @return 0=已开始连接播放, -1=失败
+ */
+int platform_radio_play(const char *url);
+
+/**
+ * @brief 立即停止网络电台
+ */
+void platform_radio_stop(void);
+
+/**
+ * @brief 查询网络电台是否在播
+ */
+int platform_radio_is_playing(void);
 
 #ifdef __cplusplus
 }
