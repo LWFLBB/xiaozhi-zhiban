@@ -392,51 +392,6 @@ static void ledger_save(const StudyLedger *l)
     rename(LEDGER_TMP, LEDGER_PATH);
 }
 
-/* Lite 每日免费试吃：独立配额文件，不改动既有学习账本格式。
- * 只有「出卡」动作扣次（next/空/show），同一张卡的追问、答题、掌握不再扣。
- * 返回剩余次数；跨天自动清零。 */
-static int study_trial_left(void)
-{
-    char date[16] = {0};
-    int cnt = 0;
-    FILE *f = fopen(TRIAL_PATH, "r");
-    if (f) {
-        char line[64];
-        while (fgets(line, sizeof(line), f)) {
-            char *nl = strpbrk(line, "\r\n");
-            if (nl) *nl = '\0';
-            if (strncmp(line, "date=", 5) == 0) snprintf(date, sizeof(date), "%s", line + 5);
-            else if (strncmp(line, "cnt=", 4) == 0) cnt = atoi(line + 4);
-        }
-        fclose(f);
-    }
-    char today[16];
-    get_today_str(today, sizeof(today));
-    if (strcmp(date, today) != 0) return TRIAL_PER_DAY;
-    int left = TRIAL_PER_DAY - cnt;
-    return left > 0 ? left : 0;
-}
-
-/* 尝试消耗一次试吃；成功返回 true 并更新剩余次数 */
-static bool study_trial_consume(int *left_out)
-{
-    int left = study_trial_left();
-    if (left <= 0) {
-        if (left_out) *left_out = 0;
-        return false;
-    }
-    char today[16];
-    get_today_str(today, sizeof(today));
-    int used = TRIAL_PER_DAY - left + 1;
-    FILE *f = fopen(TRIAL_PATH, "w");
-    if (f) {
-        fprintf(f, "date=%s\ncnt=%d\n", today, used);
-        fclose(f);
-    }
-    if (left_out) *left_out = TRIAL_PER_DAY - used;
-    return true;
-}
-
 /* 非 Pro 且 24 小时试用过期时的门控 */
 static bool study_trial_allow(const char *action, char *out, size_t out_sz)
 {
