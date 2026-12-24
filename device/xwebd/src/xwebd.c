@@ -2665,7 +2665,7 @@ static int handle_study_file(int client_fd, const char *method, const char *quer
              strcmp(fname, "math_cfg") == 0 || strcmp(fname, "poem_cfg") == 0 ||
              strcmp(fname, "poem_bank") == 0 || strcmp(fname, "english") == 0 ||
              strcmp(fname, "english_cfg") == 0 || strcmp(fname, "english_bank") == 0) &&
-            !zb_is_pro_activated()) {
+            !zb_has_pro_access()) {
             return send_error(client_fd, 403, "Pro edition required");
         }
         if (content_length < 0 || content_length > 512 * 1024)
@@ -2723,7 +2723,7 @@ static int handle_study_file(int client_fd, const char *method, const char *quer
 
 static int handle_study_preview(int client_fd, const char *body, int body_len) {
     if (!body || body_len <= 0) return send_error(client_fd, 400, "Empty body");
-    if (!strstr(body, "\"none\"") && !zb_is_pro_activated() && zb_trial_left() <= 0) {
+    if (!strstr(body, "\"none\"") && !zb_has_pro_access()) {
         return send_error(client_fd, 403, "Pro edition required");
     }
     FILE *f = fopen("/tmp/study_card.json.tmp", "wb");
@@ -2871,7 +2871,7 @@ static int handle_study_clock_bg(int client_fd, const char *method, const char *
         return send_json(client_fd, 200, "{\"ok\":true,\"cleared\":true}");
     }
     if (strcmp(method, "POST") == 0) {
-        if (!zb_is_pro_activated()) {
+        if (!zb_has_pro_access()) {
             return send_error(client_fd, 403, "Pro edition required");
         }
         return handle_study_rgb565_upload(client_fd, "/mnt/udisk/clock_bg.rgb565",
@@ -3118,10 +3118,16 @@ static int handle_license(int client_fd, const char *method, const char *body, i
     zb_get_machine_id(mid, sizeof(mid));
     if (strcmp(method, "GET") == 0) {
         bool pro = zb_is_pro_activated();
-        char resp[192];
+        int rem = zb_trial_rem_sec();
+        bool trial = (!pro && rem > 0);
+        char resp[256];
         snprintf(resp, sizeof(resp),
-                 "{\"pro\":%s,\"edition\":\"%s\",\"machine_id\":\"%s\"}",
-                 pro ? "true" : "false", pro ? "Pro" : "Lite", mid);
+                 "{\"pro\":%s,\"trial_active\":%s,\"trial_rem_sec\":%d,\"edition\":\"%s\",\"machine_id\":\"%s\"}",
+                 pro ? "true" : "false",
+                 trial ? "true" : "false",
+                 rem,
+                 pro ? "Pro" : (trial ? "Trial" : "Lite"),
+                 mid);
         return send_json(client_fd, 200, resp);
     }
     if (strcmp(method, "POST") == 0) {

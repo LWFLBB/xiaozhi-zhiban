@@ -437,18 +437,15 @@ static bool study_trial_consume(int *left_out)
     return true;
 }
 
-/* 非 Pro 时的门控：出卡消耗试吃，其他动作放行以便完整体验一张卡 */
+/* 非 Pro 且 24 小时试用过期时的门控 */
 static bool study_trial_allow(const char *action, char *out, size_t out_sz)
 {
-    if (zb_is_pro_activated()) return true;
+    if (zb_has_pro_access()) return true;
     bool is_draw = (!action || !action[0] ||
                     strcmp(action, "next") == 0 || strcmp(action, "show") == 0);
     if (!is_draw) return true;
-    int left = 0;
-    if (study_trial_consume(&left)) return true;
     snprintf(out, out_sz,
-             "今日 %d 次免费学习体验已用完。Pro 版 19.9 元一机一码永久解锁全套学习卡、学习账本与家长工作台学习页，请到手机工作台「激活 Pro」扫码获取，含售后与后续更新。",
-             TRIAL_PER_DAY);
+             "24 小时免费体验已结束。Pro 版 19.9 元一机一码永久解锁全套学习卡、儿童故事与家长工作台，请到手机工作台或桌面「解锁 Pro」扫码获取。");
     return false;
 }
 

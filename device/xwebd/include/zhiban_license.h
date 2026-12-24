@@ -504,33 +504,83 @@ static bool zb_is_pro_activated(void) {
     return ok;
 }
 
-/* ==================== Lite 每日免费试吃配额（sair / xwebd / launcher 共用） ==================== */
-#define ZB_TRIAL_PATH    "/var/upgrade/study_trial.conf"
-#define ZB_TRIAL_PER_DAY 3
+/* ==================== 首次联网 24 小时全功能 Pro 试用（sair / xwebd / launcher 共用） ==================== */
+#define ZB_TRIAL_TS_PATH      "/var/upgrade/.sys_ts"
+#define ZB_TRIAL_DURATION_SEC 86400
+#define ZB_TIME_VALID_MIN     1700000000L
 
-/* 返回当日剩余免费出卡次数；跨天自动归零，配额文件由 sair 在出卡时写入 */
-static int zb_trial_left(void) {
-    char date[16] = {0};
-    int cnt = 0;
-    FILE *f = fopen(ZB_TRIAL_PATH, "r");
+static void zb_trial_touch(void) {
+    if (zb_is_pro_activated()) return;
+    time_t now = time(NULL);
+    if (now < ZB_TIME_VALID_MIN) return;
+
+    char mid[32] = {0};
+    zb_get_machine_id(mid, sizeof(mid));
+    if (!mid[0]) return;
+
+    FILE *f = fopen(ZB_TRIAL_TS_PATH, "r");
     if (f) {
-        char line[64];
+        char fmid[32] = {0};
+        long fts = 0;
+        char line[96];
         while (fgets(line, sizeof(line), f)) {
             char *nl = strpbrk(line, "\r\n");
             if (nl) *nl = '\0';
-            if (strncmp(line, "date=", 5) == 0) snprintf(date, sizeof(date), "%s", line + 5);
-            else if (strncmp(line, "cnt=", 4) == 0) cnt = atoi(line + 4);
+            if (strncmp(line, "mid=", 4) == 0) snprintf(fmid, sizeof(fmid), "%s", line + 4);
+            else if (strncmp(line, "ts=", 3) == 0) fts = atol(line + 3);
         }
         fclose(f);
+        if (fts >= ZB_TIME_VALID_MIN && strcmp(fmid, mid) == 0) return;
     }
+
+    FILE *wf = fopen(ZB_TRIAL_TS_PATH ".tmp", "w");
+    if (wf) {
+        fprintf(wf, "mid=%s\nts=%ld\n", mid, (long)now);
+        fclose(wf);
+        rename(ZB_TRIAL_TS_PATH ".tmp", ZB_TRIAL_TS_PATH);
+    }
+}
+
+/* 返回 24 小时试用剩余秒数；已激活 Pro、未联网校时或已到期均返回 0 */
+static int zb_trial_rem_sec(void) {
+    if (zb_is_pro_activated()) return 0;
+    zb_trial_touch();
     time_t now = time(NULL);
-    struct tm lt;
-    localtime_r(&now, &lt);
-    char today[16];
-    strftime(today, sizeof(today), "%Y-%m-%d", &lt);
-    if (strcmp(date, today) != 0) return ZB_TRIAL_PER_DAY;
-    int left = ZB_TRIAL_PER_DAY - cnt;
-    return left > 0 ? left : 0;
+    if (now < ZB_TIME_VALID_MIN) return 0;
+
+    FILE *f = fopen(ZB_TRIAL_TS_PATH, "r");
+    if (!f) return 0;
+    char fmid[32] = {0};
+    long fts = 0;
+    char line[96];
+    while (fgets(line, sizeof(line), f)) {
+        char *nl = strpbrk(line, "\r\n");
+        if (nl) *nl = '\0';
+        if (strncmp(line, "mid=", 4) == 0) snprintf(fmid, sizeof(fmid), "%s", line + 4);
+        else if (strncmp(line, "ts=", 3) == 0) fts = atol(line + 3);
+    }
+    fclose(f);
+
+    char mid[32] = {0};
+    zb_get_machine_id(mid, sizeof(mid));
+    if (fts < ZB_TIME_VALID_MIN || !fmid[0] || strcmp(fmid, mid) != 0) return 0;
+    if (now < fts) return 0;
+    long elapsed = (long)(now - fts);
+    if (elapsed >= ZB_TRIAL_DURATION_SEC) return 0;
+    return (int)(ZB_TRIAL_DURATION_SEC - elapsed);
+}
+
+static bool zb_is_trial_active(void) {
+    return (!zb_is_pro_activated() && zb_trial_rem_sec() > 0);
+}
+
+static bool zb_has_pro_access(void) {
+    return (zb_is_pro_activated() || zb_is_trial_active());
+}
+
+/* 兼容旧调用：试用期内或已激活 Pro 返回 99，否则返回 0 */
+static int zb_trial_left(void) {
+    return zb_has_pro_access() ? 99 : 0;
 }
 
 #endif /* ZHIBAN_LICENSE_H */
