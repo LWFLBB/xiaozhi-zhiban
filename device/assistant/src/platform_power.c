@@ -3225,7 +3225,7 @@ static void *story_play_thread(void *arg)
     }
     setvbuf(fp, NULL, _IOFBF, 65536);
     mhttp_sink_t sink = {file_sink_write, fp, 1, my_gen, 0, "AppleCoreMedia/1.0", 0};
-    int rc = mhttp_fetch_internal(ctx->url, &sink, 20);
+    int rc = mhttp_fetch_internal(ctx->url, &sink, 45);
     fclose(fp);
 
     if (g_music_stop_req || my_gen != g_music_gen) {
@@ -3252,13 +3252,19 @@ int platform_story_play_url(const char *url, int start_ms, unsigned int seq)
 {
     if (!url || !url[0]) return -1;
     platform_music_stop();
+    platform_radio_stop();
     g_music_stop_req = 0;
     g_music_gen++;
     story_write_status("/tmp/story_dl_status.json", seq, "downloading");
 
     story_task_ctx_t *ctx = (story_task_ctx_t *)calloc(1, sizeof(story_task_ctx_t));
     if (!ctx) return -1;
-    snprintf(ctx->url, sizeof(ctx->url), "%s", url);
+    /* 荔枝音频源支持明文 HTTP，优先降级走 HTTP 省去老芯片 TLS 握手耗时与弱网握手超时 */
+    if (strncmp(url, "https://cdn.lizhi.fm/", 21) == 0) {
+        snprintf(ctx->url, sizeof(ctx->url), "http://%s", url + 8);
+    } else {
+        snprintf(ctx->url, sizeof(ctx->url), "%s", url);
+    }
     ctx->start_ms = start_ms > 0 ? start_ms : 0;
     ctx->seq = seq;
 

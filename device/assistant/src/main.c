@@ -2981,6 +2981,9 @@ static int wait_for_network(int timeout_sec)
 
 int main(int argc, char *argv[])
 {
+    /* 进程启动第 0ms 先忽略 SIGUSR1，防止初始化完成前收到唤醒信号被默认动作终止；
+     * 稍后 setup_signals() 会安装正式 sigusr1_handler */
+    signal(SIGUSR1, SIG_IGN);
     int ret;
 
     /* 命令行工具快速通道：供救砖回原厂 / 翻新机出厂复位 / 一键刷机重置独立 nand0p3 唤醒分区 */
