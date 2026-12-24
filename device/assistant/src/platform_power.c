@@ -2260,11 +2260,17 @@ static void *local_music_thread(void *arg)
         }
         pthread_mutex_unlock(&g_mp_mutex);
 
-        if (stopped_for_pause) {
-            if (gen == g_music_gen) g_music_playing = 0;
+        if (stopped_for_pause || g_local_paused) {
+            if (gen == g_music_gen) {
+                g_music_playing = 0;
+                g_local_paused = 0;
+                local_music_write_status(0);
+            }
             return NULL;
         }
         if (g_music_stop_req || gen != g_music_gen) break;
+        /* 在线故事临时文件仅单集播放，禁止扫描 /mnt/udisk/ 把旧缓存或提示音当下一首连播 */
+        if (strstr(cur_path, "/mnt/udisk/zb_story.") != NULL) break;
 
         if (g_local_play_mode == 1) {
             continue; /* 单曲循环 */
