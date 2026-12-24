@@ -3513,9 +3513,11 @@ int main(int argc, char *argv[])
         if (app->pending_api_abort)
         {
             app->pending_api_abort = 0;
+            app->pending_study_prompt[0] = '\0';
+            unlink("/tmp/study_prompt.txt");
             PLOG_I("API", "处理挂起的中止请求");
             xiaozhi_state_t cur = state_machine_get_state(&app->sm);
-            if (cur == kStateListening || cur == kStateSpeaking)
+            if (cur == kStateListening || cur == kStateSpeaking || cur == kStateConnecting)
             {
                 state_machine_transition(&app->sm, kStateCleaning);
             }
@@ -3620,45 +3622,55 @@ int main(int argc, char *argv[])
         /* 处理API唤醒请求（支持工作台投屏携带学习引导词） */
         if (app->pending_api_wakeup)
         {
-            app->pending_api_wakeup = 0;
-            /* 学习投屏/工作台唤醒前先停音乐，与语音唤醒(on_wakeup_event)一致，避免双声叠播 */
-            platform_music_stop();
-            platform_radio_stop();
-            FILE *pf = fopen("/tmp/study_prompt.txt", "r");
-            if (pf)
-            {
-                size_t pn = fread(app->pending_study_prompt, 1, sizeof(app->pending_study_prompt) - 1, pf);
-                app->pending_study_prompt[pn] = '\0';
-                fclose(pf);
-                unlink("/tmp/study_prompt.txt");
-            }
-            PLOG_I("API", "处理挂起的唤醒请求 (prompt=%s)", app->pending_study_prompt[0] ? "yes" : "no");
+            /* 若此时刚执行过 abort 正处于 Cleaning/Starting 过渡态，暂缓消费，
+             * 等几十毫秒回到 Idle 后立刻触发新题唤醒，避免快速切题丢语音 */
             xiaozhi_state_t cur = state_machine_get_state(&app->sm);
-            if (cur == kStateIdle || cur == kStateSpeaking)
+            if (cur == kStateCleaning || cur == kStateStarting)
             {
-                if (cur == kStateSpeaking && app->player_initialized)
-                {
-                    app->player.aborted = true;
-                    audio_player_stop(&app->player);
-                }
-                app->pending_wakeup = 1;
-                app->pending_wakeup_type = 0;
+                /* 保留 pending_api_wakeup=1，下一轮主循环再消费 */
             }
-            else if (cur == kStateListening && app->pending_study_prompt[0] &&
-                     protocol_handler_is_connected(&app->proto))
+            else
             {
-                if (app->player_initialized)
+                app->pending_api_wakeup = 0;
+                /* 学习投屏/工作台唤醒前先停音乐，与语音唤醒(on_wakeup_event)一致，避免双声叠播 */
+                platform_music_stop();
+                platform_radio_stop();
+                FILE *pf = fopen("/tmp/study_prompt.txt", "r");
+                if (pf)
                 {
-                    app->player.aborted = true;
-                    audio_player_stop(&app->player);
+                    size_t pn = fread(app->pending_study_prompt, 1, sizeof(app->pending_study_prompt) - 1, pf);
+                    app->pending_study_prompt[pn] = '\0';
+                    fclose(pf);
+                    unlink("/tmp/study_prompt.txt");
                 }
-                if (app->recorder_initialized)
+                PLOG_I("API", "处理挂起的唤醒请求 (state=%s, prompt=%s)",
+                       state_machine_get_state_name(cur), app->pending_study_prompt[0] ? "yes" : "no");
+                if (cur == kStateIdle || cur == kStateSpeaking)
                 {
-                    audio_recorder_module_stop_sending(&app->recorder_mod);
+                    if (cur == kStateSpeaking && app->player_initialized)
+                    {
+                        app->player.aborted = true;
+                        audio_player_stop(&app->player);
+                    }
+                    app->pending_wakeup = 1;
+                    app->pending_wakeup_type = 0;
                 }
-                protocol_handler_send_abort(&app->proto, "study_cast");
-                protocol_handler_send_wake_text(&app->proto, app->pending_study_prompt);
-                app->pending_study_prompt[0] = '\0';
+                else if (cur == kStateListening && app->pending_study_prompt[0] &&
+                         protocol_handler_is_connected(&app->proto))
+                {
+                    if (app->player_initialized)
+                    {
+                        app->player.aborted = true;
+                        audio_player_stop(&app->player);
+                    }
+                    if (app->recorder_initialized)
+                    {
+                        audio_recorder_module_stop_sending(&app->recorder_mod);
+                    }
+                    protocol_handler_send_abort(&app->proto, "study_cast");
+                    protocol_handler_send_wake_text(&app->proto, app->pending_study_prompt);
+                    app->pending_study_prompt[0] = '\0';
+                }
             }
         }
 

@@ -2721,6 +2721,97 @@ static int handle_study_file(int client_fd, const char *method, const char *quer
     return send_error(client_fd, 405, "Method not allowed");
 }
 
+/* 内置屏幕背光读写：直接操作 owl_backlight 并持久化到 /var/upgrade/clock_prefs.conf */
+static int handle_backlight_builtin(int client_fd, const char *method, const char *body, int body_len) {
+    const char *bl_path = "/sys/class/backlight/owl_backlight/brightness";
+    const char *prefs_path = "/var/upgrade/clock_prefs.conf";
+    const char *prefs_tmp  = "/var/upgrade/clock_prefs.conf.tmp";
+
+    if (strcmp(method, "GET") == 0) {
+        int val = 400;
+        char buf[32] = {0};
+        if (read_file_string(bl_path, buf, sizeof(buf)) > 0) {
+            int v = atoi(buf);
+            if (v >= 0 && v <= 1023) val = v;
+        } else {
+            FILE *pf = fopen(prefs_path, "r");
+            if (pf) {
+                char line[128];
+                while (fgets(line, sizeof(line), pf)) {
+                    int v = 0;
+                    if (sscanf(line, "brightness=%d", &v) == 1 && v >= 10 && v <= 900) {
+                        val = v;
+                        break;
+                    }
+                }
+                fclose(pf);
+            }
+        }
+        char resp[128];
+        snprintf(resp, sizeof(resp), "{\"enable\":1,\"brightness\":%d}", val);
+        return send_json(client_fd, 200, resp);
+    }
+
+    if (strcmp(method, "PUT") == 0 || strcmp(method, "POST") == 0) {
+        int val = 400;
+        if (body && body_len > 0) {
+            const char *p = strstr(body, "\"brightness\"");
+            if (p) {
+                const char *c = strchr(p + 12, ':');
+                if (c) val = atoi(c + 1);
+            }
+        }
+        if (val < 10) val = 10;
+        if (val > 900) val = 900;
+
+        FILE *bf = fopen(bl_path, "w");
+        if (bf) {
+            fprintf(bf, "%d\n", val);
+            fclose(bf);
+        }
+
+        /* 保留原 clock_prefs.conf 其它键值，仅更新 brightness= */
+        char out[1024];
+        size_t pos = 0;
+        int replaced = 0;
+        FILE *rf = fopen(prefs_path, "r");
+        if (rf) {
+            char line[128];
+            while (fgets(line, sizeof(line), rf)) {
+                if (strncmp(line, "brightness=", 11) == 0) {
+                    if (!replaced && pos + 32 < sizeof(out)) {
+                        pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "brightness=%d\n", val);
+                        replaced = 1;
+                    }
+                } else {
+                    size_t ln = strlen(line);
+                    if (pos + ln < sizeof(out) - 1) {
+                        memcpy(out + pos, line, ln);
+                        pos += ln;
+                    }
+                }
+            }
+            fclose(rf);
+        }
+        if (!replaced && pos + 32 < sizeof(out)) {
+            pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "brightness=%d\n", val);
+        }
+        out[pos] = '\0';
+        FILE *wf = fopen(prefs_tmp, "wb");
+        if (wf) {
+            fwrite(out, 1, pos, wf);
+            fflush(wf);
+            fclose(wf);
+            rename(prefs_tmp, prefs_path);
+        }
+
+        char resp[128];
+        snprintf(resp, sizeof(resp), "{\"ok\":true,\"enable\":1,\"brightness\":%d}", val);
+        return send_json(client_fd, 200, resp);
+    }
+    return send_error(client_fd, 405, "Method not allowed");
+}
+
 static int handle_study_preview(int client_fd, const char *body, int body_len) {
     if (!body || body_len <= 0) return send_error(client_fd, 400, "Empty body");
     if (!strstr(body, "\"none\"") && !zb_has_pro_access()) {
@@ -3295,11 +3386,9 @@ static int handle_request(int client_fd) {
         return xwplug_forward(client_fd, "GET", "usb/mode", query, NULL, 0);
     if (strcmp(method, "POST") == 0 && strcmp(path, "/api/usb/mode") == 0)
         return xwplug_forward(client_fd, "POST", "usb/mode", query, body, body_received);
-    /* 灯控聚合插件(2026-08-31): 屏幕背光并入 xwplug-lights */
-    if (strcmp(method, "GET") == 0 && strcmp(path, "/api/backlight") == 0)
-        return xwplug_forward(client_fd, "GET", "lights/backlight", query, NULL, 0);
-    if (strcmp(method, "PUT") == 0 && strcmp(path, "/api/backlight") == 0)
-        return xwplug_forward(client_fd, "PUT", "lights/backlight", query, body, body_received);
+    /* 内置屏幕背光接口（无需外部插件，直接读写 owl_backlight 并持久化） */
+    if (strcmp(path, "/api/backlight") == 0)
+        return handle_backlight_builtin(client_fd, method, body, body_received);
 
     /* 路由表查找 */
     for (int i = 0; g_routes[i].handler; i++) {
