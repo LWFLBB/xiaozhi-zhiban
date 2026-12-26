@@ -3259,6 +3259,275 @@ static int handle_license(int client_fd, const char *method, const char *body, i
     return send_error(client_fd, 405, "Method not allowed");
 }
 
+/* ===== 桌面搭子（edition=dz）: /studio_dz.html 与 /api/dz/ 接口 ===== */
+#define DZ_CFG_PATH     "/mnt/udisk/dz/config.json"
+#define DZ_PCSTAT_PATH  "/tmp/dz_pcstat.json"
+
+typedef struct {
+    int face;
+    int auto_night;
+    int photo_overlay;
+    int night_start_h;
+    int night_end_h;
+    int pet_idx;
+    int persona_idx;
+    int radio_ch;
+    int music_style;
+    int sleep_timer_min;
+    int pcstat_enabled;
+} DzCfg;
+
+static void dz_cfg_defaults(DzCfg *c) {
+    c->face = 0;
+    c->auto_night = 0;
+    c->photo_overlay = 0;
+    c->night_start_h = 23;
+    c->night_end_h = 7;
+    c->pet_idx = 0;
+    c->persona_idx = 0;
+    c->radio_ch = 0;
+    c->music_style = 0;
+    c->sleep_timer_min = 30;
+    c->pcstat_enabled = 0;
+}
+
+static int dz_parse_flag(const char *json, const char *key, int *out) {
+    int b = parse_json_bool(json, key);
+    if (b >= 0) { *out = b; return 0; }
+    int v = 0;
+    if (parse_json_int(json, key, &v) == 0) { *out = (v != 0); return 0; }
+    return -1;
+}
+
+static void dz_cfg_apply(DzCfg *c, const char *json) {
+    int v = 0;
+    if (parse_json_int(json, "face", &v) == 0 && v >= 0 && v <= 5) c->face = v;
+    if (dz_parse_flag(json, "auto_night", &v) == 0) c->auto_night = v;
+    if (dz_parse_flag(json, "photo_overlay", &v) == 0) c->photo_overlay = v;
+    if (parse_json_int(json, "night_start_h", &v) == 0 && v >= 0 && v <= 23) c->night_start_h = v;
+    if (parse_json_int(json, "night_end_h", &v) == 0 && v >= 0 && v <= 23) c->night_end_h = v;
+    if (parse_json_int(json, "pet_idx", &v) == 0 && v >= -1 && v <= 7) c->pet_idx = v;
+    if (parse_json_int(json, "persona_idx", &v) == 0 && v >= 0 && v <= 3) c->persona_idx = v;
+    if (parse_json_int(json, "radio_ch", &v) == 0 && v >= 0 && v <= 5) c->radio_ch = v;
+    if (parse_json_int(json, "music_style", &v) == 0 && v >= 0 && v <= 2) c->music_style = v;
+    if (parse_json_int(json, "sleep_timer_min", &v) == 0 && v >= 0 && v <= 480) c->sleep_timer_min = v;
+    if (dz_parse_flag(json, "pcstat_enabled", &v) == 0) c->pcstat_enabled = v;
+}
+
+static int dz_write_atomic(const char *path, const char *data, size_t len) {
+    char tmp_path[PATH_MAX];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", path, (int)getpid());
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(tmp_path);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    fsync(fd);
+    close(fd);
+    if (rename(tmp_path, path) != 0) { unlink(tmp_path); return -1; }
+    return 0;
+}
+
+static int handle_get_studio_dz_html(int client_fd) {
+    FILE *f = fopen("/mnt/udisk/www/studio_dz.html", "rb");
+    if (!f) {
+        const char *msg = "<!doctype html><meta charset=utf-8><h3>桌搭工作台页面未安装 (/mnt/udisk/www/studio_dz.html)</h3>";
+        char hdr[256];
+        int hlen = snprintf(hdr, sizeof(hdr),
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=utf-8\r\n"
+                            "Content-Length: %zu\r\nConnection: close\r\n\r\n", strlen(msg));
+        send_all(client_fd, hdr, (size_t)hlen);
+        send_all(client_fd, msg, strlen(msg));
+        return 0;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char hdr[256];
+    int hlen = snprintf(hdr, sizeof(hdr),
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                        "Cache-Control: no-cache\r\nContent-Length: %ld\r\nConnection: close\r\n\r\n", sz);
+    if (send_all(client_fd, hdr, (size_t)hlen) == 0) {
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            if (send_all(client_fd, buf, n) != 0) break;
+        }
+    }
+    fclose(f);
+    return 0;
+}
+
+static int dz_req_has_key(const char *json, const char *key) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    return strstr(json, pat) != NULL;
+}
+
+/* 返回 0=缺省，1=合法整数，-1=存在但不是合法整数 */
+static int dz_req_int_strict(const char *json, const char *key, int *out) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ':') p++;
+    if (!(*p == '-' || (*p >= '0' && *p <= '9'))) return -1;
+    char *end = NULL;
+    long v = strtol(p, &end, 10);
+    if (end == p || v < -100000 || v > 100000) return -1;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
+    if (*end != ',' && *end != '}' && *end != ']' && *end != '\0') return -1;
+    *out = (int)v;
+    return 1;
+}
+
+/* 返回 0=缺省，1=合法布尔，-1=存在但不是 true/false 字面量（严格，不接受数字/字符串） */
+static int dz_req_bool_strict(const char *json, const char *key, int *out) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ':') p++;
+    const char *e = NULL;
+    if (strncmp(p, "true", 4) == 0) { *out = 1; e = p + 4; }
+    else if (strncmp(p, "false", 5) == 0) { *out = 0; e = p + 5; }
+    else return -1;
+    while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++;
+    if (*e != ',' && *e != '}' && *e != ']' && *e != '\0') return -1;
+    return 1;
+}
+
+static int dz_validate_cfg_req(const char *json, char *err, size_t es) {
+    static const struct {
+        const char *key;
+        int minv, maxv;
+    } INTS[] = {
+        {"face", 0, 5},
+        {"night_start_h", 0, 23},
+        {"night_end_h", 0, 23},
+        {"pet_idx", -1, 7},
+        {"persona_idx", 0, 3},
+        {"radio_ch", 0, 5},
+        {"music_style", 0, 2},
+        {"sleep_timer_min", 0, 480},
+    };
+    for (size_t i = 0; i < sizeof(INTS) / sizeof(INTS[0]); i++) {
+        int v = 0;
+        int r = dz_req_int_strict(json, INTS[i].key, &v);
+        if (r < 0) {
+            snprintf(err, es, "%s must be an integer", INTS[i].key);
+            return -1;
+        }
+        if (r > 0 && (v < INTS[i].minv || v > INTS[i].maxv)) {
+            snprintf(err, es, "%s must be %d..%d", INTS[i].key, INTS[i].minv, INTS[i].maxv);
+            return -1;
+        }
+    }
+    static const char *const BOOLS[] = {"auto_night", "photo_overlay", "pcstat_enabled"};
+    for (size_t i = 0; i < sizeof(BOOLS) / sizeof(BOOLS[0]); i++) {
+        int v = 0;
+        if (dz_req_bool_strict(json, BOOLS[i], &v) < 0) {
+            snprintf(err, es, "%s must be boolean", BOOLS[i]);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int handle_dz_config(int client_fd, const char *method, const char *body, int body_len) {
+    if (strcmp(method, "GET") == 0) {
+        char buf[2048];
+        FILE *f = fopen(DZ_CFG_PATH, "rb");
+        if (f) {
+            size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+            fclose(f);
+            buf[n] = '\0';
+            if (n > 0) return send_json(client_fd, 200, buf);
+        }
+        return send_json(client_fd, 200,
+            "{\"face\":0,\"auto_night\":false,\"photo_overlay\":false,\"night_start_h\":23,\"night_end_h\":7,"
+            "\"pet_idx\":0,\"persona_idx\":0,\"radio_ch\":0,\"music_style\":0,"
+            "\"sleep_timer_min\":30,\"pcstat_enabled\":false}");
+    }
+    if (strcmp(method, "POST") == 0) {
+        if (!body || body_len <= 0 || body_len > 2048)
+            return send_error(client_fd, 400, "Invalid config payload");
+        char req[2049];
+        memcpy(req, body, (size_t)body_len);
+        req[body_len] = '\0';
+        if (strchr(req, '{') == NULL) return send_error(client_fd, 400, "Invalid JSON");
+
+        char verr[96];
+        if (dz_validate_cfg_req(req, verr, sizeof(verr)) != 0)
+            return send_error(client_fd, 400, verr);
+
+        DzCfg c;
+        dz_cfg_defaults(&c);
+        char cur[2048];
+        FILE *f = fopen(DZ_CFG_PATH, "rb");
+        if (f) {
+            size_t n = fread(cur, 1, sizeof(cur) - 1, f);
+            fclose(f);
+            cur[n] = '\0';
+            if (n > 0) dz_cfg_apply(&c, cur);
+        }
+        dz_cfg_apply(&c, req);
+
+        char out[640];
+        int len = snprintf(out, sizeof(out),
+            "{\n"
+            "  \"face\": %d,\n"
+            "  \"auto_night\": %s,\n"
+            "  \"photo_overlay\": %s,\n"
+            "  \"night_start_h\": %d,\n"
+            "  \"night_end_h\": %d,\n"
+            "  \"pet_idx\": %d,\n"
+            "  \"persona_idx\": %d,\n"
+            "  \"radio_ch\": %d,\n"
+            "  \"music_style\": %d,\n"
+            "  \"sleep_timer_min\": %d,\n"
+            "  \"pcstat_enabled\": %s\n"
+            "}\n",
+            c.face, c.auto_night ? "true" : "false", c.photo_overlay ? "true" : "false",
+            c.night_start_h, c.night_end_h, c.pet_idx, c.persona_idx,
+            c.radio_ch, c.music_style, c.sleep_timer_min,
+            c.pcstat_enabled ? "true" : "false");
+        if (len <= 0 || len >= (int)sizeof(out))
+            return send_error(client_fd, 500, "Config encode failed");
+        mkdir("/mnt/udisk/dz", 0755);
+        if (dz_write_atomic(DZ_CFG_PATH, out, (size_t)len) != 0)
+            return send_error(client_fd, 500, "Cannot write config");
+        return send_json(client_fd, 200, "{\"ok\":true}");
+    }
+    return send_error(client_fd, 405, "Method not allowed");
+}
+
+static int handle_post_dz_pcstat(int client_fd, const char *body, int body_len) {
+    if (!body || body_len <= 0 || body_len > 4096)
+        return send_error(client_fd, 400, "Invalid pcstat payload");
+    const char *p = body;
+    int remaining = body_len;
+    while (remaining > 0 && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) { p++; remaining--; }
+    while (remaining > 0 &&
+           (p[remaining - 1] == ' ' || p[remaining - 1] == '\t' ||
+            p[remaining - 1] == '\r' || p[remaining - 1] == '\n')) remaining--;
+    if (remaining <= 0 || p[0] != '{' || p[remaining - 1] != '}')
+        return send_error(client_fd, 400, "Invalid JSON object");
+    if (dz_write_atomic(DZ_PCSTAT_PATH, p, (size_t)remaining) != 0)
+        return send_error(client_fd, 500, "Cannot write pcstat");
+    return send_json(client_fd, 200, "{\"ok\":true}");
+}
+
 static int handle_request(int client_fd) {
     char req_buf[XWEBD_REQ_BUF_SIZE];
     int total = 0;
@@ -3345,6 +3614,13 @@ static int handle_request(int client_fd) {
         return handle_license(client_fd, method, body, body_received);
     if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/studio") == 0))
         return handle_get_studio_html(client_fd);
+    /* 桌搭版工作台与配置/副屏接口 */
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/studio_dz.html") == 0)
+        return handle_get_studio_dz_html(client_fd);
+    if ((strcmp(method, "GET") == 0 || strcmp(method, "POST") == 0) && strcmp(path, "/api/dz/config") == 0)
+        return handle_dz_config(client_fd, method, body, body_received);
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/dz/pcstat") == 0)
+        return handle_post_dz_pcstat(client_fd, body, body_received);
     if (strcmp(path, "/api/study/file") == 0)
         return handle_study_file(client_fd, method, query, content_length, body, body_received);
     if (strcmp(method, "POST") == 0 && strcmp(path, "/api/study/preview") == 0)
