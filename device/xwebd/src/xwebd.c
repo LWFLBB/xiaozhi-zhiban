@@ -2603,7 +2603,7 @@ static int handle_get_studio_html(int client_fd) {
         char hdr[256];
         int hlen = snprintf(hdr, sizeof(hdr),
                             "HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=utf-8\r\n"
-                            "Content-Length: %zu\r\nConnection: close\r\n\r\n", strlen(msg));
+                            "Cache-Control: no-store\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", strlen(msg));
         send_all(client_fd, hdr, (size_t)hlen);
         send_all(client_fd, msg, strlen(msg));
         return 0;
@@ -2614,7 +2614,9 @@ static int handle_get_studio_html(int client_fd) {
     char hdr[256];
     int hlen = snprintf(hdr, sizeof(hdr),
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-                        "Cache-Control: no-cache\r\nContent-Length: %ld\r\nConnection: close\r\n\r\n", sz);
+                        "Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n"
+                        "Pragma: no-cache\r\nExpires: 0\r\n"
+                        "Content-Length: %ld\r\nConnection: close\r\n\r\n", sz);
     if (send_all(client_fd, hdr, (size_t)hlen) == 0) {
         char buf[4096];
         size_t n;
@@ -3368,7 +3370,7 @@ static int handle_get_studio_dz_html(int client_fd) {
         char hdr[256];
         int hlen = snprintf(hdr, sizeof(hdr),
                             "HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=utf-8\r\n"
-                            "Content-Length: %zu\r\nConnection: close\r\n\r\n", strlen(msg));
+                            "Cache-Control: no-store\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", strlen(msg));
         send_all(client_fd, hdr, (size_t)hlen);
         send_all(client_fd, msg, strlen(msg));
         return 0;
@@ -3379,7 +3381,9 @@ static int handle_get_studio_dz_html(int client_fd) {
     char hdr[256];
     int hlen = snprintf(hdr, sizeof(hdr),
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-                        "Cache-Control: no-cache\r\nContent-Length: %ld\r\nConnection: close\r\n\r\n", sz);
+                        "Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n"
+                        "Pragma: no-cache\r\nExpires: 0\r\n"
+                        "Content-Length: %ld\r\nConnection: close\r\n\r\n", sz);
     if (send_all(client_fd, hdr, (size_t)hlen) == 0) {
         char buf[4096];
         size_t n;
