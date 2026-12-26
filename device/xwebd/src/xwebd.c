@@ -2996,59 +2996,84 @@ static bool has_tf_mounted(void) {
     return ok;
 }
 
+#define LOCAL_MUSIC_API_MAX 512
+#define LOCAL_MUSIC_API_DEPTH 3
+
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+} local_music_json_t;
+
+static int local_music_json_append(local_music_json_t *jb, const char *s) {
+    size_t n = strlen(s);
+    if (jb->len + n + 1 > jb->cap) {
+        size_t ncap = jb->cap ? jb->cap : 4096;
+        while (ncap < jb->len + n + 1) ncap *= 2;
+        if (ncap > 1024 * 1024) return -1;
+        char *nb = (char *)realloc(jb->buf, ncap);
+        if (!nb) return -1;
+        jb->buf = nb;
+        jb->cap = ncap;
+    }
+    memcpy(jb->buf + jb->len, s, n + 1);
+    jb->len += n;
+    return 0;
+}
+
+static void local_music_scan_dir(const char *dir, const char *loc, int depth,
+                                 local_music_json_t *jb, int *cnt, int *oom) {
+    if (*oom || *cnt >= LOCAL_MUSIC_API_MAX) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL && *cnt < LOCAL_MUSIC_API_MAX && !*oom) {
+        if (ent->d_name[0] == '.') continue;
+        if (depth == 0 && strcmp(ent->d_name, "stories") == 0) continue;
+        char full[512];
+        int fn = snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
+        if (fn <= 0 || fn >= (int)sizeof(full)) continue;
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (depth < LOCAL_MUSIC_API_DEPTH)
+                local_music_scan_dir(full, loc, depth + 1, jb, cnt, oom);
+            continue;
+        }
+        if (!is_audio_ext_str(ent->d_name)) continue;
+        char en[512], ep[1024], item[1792];
+        json_escape(ent->d_name, en, sizeof(en));
+        json_escape(full, ep, sizeof(ep));
+        int ilen = snprintf(item, sizeof(item),
+                            "%s{\"name\":\"%s\",\"path\":\"%s\",\"loc\":\"%s\"}",
+                            *cnt > 0 ? "," : "", en, ep, loc);
+        if (ilen <= 0 || ilen >= (int)sizeof(item)) continue;
+        if (local_music_json_append(jb, item) != 0) { *oom = 1; break; }
+        (*cnt)++;
+    }
+    closedir(d);
+}
+
 static int handle_study_local_music(int client_fd, const char *method, const char *query,
                                     const char *body, int body_len) {
     if (strcmp(method, "GET") == 0) {
-        size_t cap = 16384;
-        char *buf = (char *)malloc(cap);
-        if (!buf) return send_error(client_fd, 500, "OOM");
         bool tf = has_tf_mounted();
-        int len = snprintf(buf, cap, "{\"tf_mounted\":%s,\"songs\":[", tf ? "true" : "false");
+        local_music_json_t jb = {0};
+        char head[128];
+        snprintf(head, sizeof(head), "{\"tf_mounted\":%s,\"songs\":[", tf ? "true" : "false");
+        if (local_music_json_append(&jb, head) != 0) return send_error(client_fd, 500, "OOM");
         static const char *DIRS[3] = {"/mnt/card", "/mnt/external", "/mnt/udisk/music"};
         static const char *LOCS[3] = {"TF卡", "外接存储", "机身"};
-        int cnt = 0;
-        for (int di = 0; di < 3 && cnt < 60 && len + 512 < (int)cap; di++) {
-            DIR *d = opendir(DIRS[di]);
-            if (!d) continue;
-            struct dirent *ent;
-            while ((ent = readdir(d)) != NULL && cnt < 60 && len + 512 < (int)cap) {
-                if (ent->d_name[0] == '.') continue;
-                char full[384];
-                snprintf(full, sizeof(full), "%s/%s", DIRS[di], ent->d_name);
-                struct stat st;
-                if (stat(full, &st) != 0) continue;
-                if (S_ISDIR(st.st_mode)) {
-                    DIR *sd = opendir(full);
-                    if (sd) {
-                        struct dirent *se;
-                        while ((se = readdir(sd)) != NULL && cnt < 60 && len + 512 < (int)cap) {
-                            if (!is_audio_ext_str(se->d_name)) continue;
-                            char subfull[384], en[256], ep[512];
-                            snprintf(subfull, sizeof(subfull), "%s/%s", full, se->d_name);
-                            json_escape(se->d_name, en, sizeof(en));
-                            json_escape(subfull, ep, sizeof(ep));
-                            len += snprintf(buf + len, cap - (size_t)len,
-                                            "%s{\"name\":\"%s\",\"path\":\"%s\",\"loc\":\"%s\"}",
-                                            cnt > 0 ? "," : "", en, ep, LOCS[di]);
-                            cnt++;
-                        }
-                        closedir(sd);
-                    }
-                } else if (is_audio_ext_str(ent->d_name)) {
-                    char en[256], ep[512];
-                    json_escape(ent->d_name, en, sizeof(en));
-                    json_escape(full, ep, sizeof(ep));
-                    len += snprintf(buf + len, cap - (size_t)len,
-                                    "%s{\"name\":\"%s\",\"path\":\"%s\",\"loc\":\"%s\"}",
-                                    cnt > 0 ? "," : "", en, ep, LOCS[di]);
-                    cnt++;
-                }
-            }
-            closedir(d);
+        int cnt = 0, oom = 0;
+        for (int di = 0; di < 3 && cnt < LOCAL_MUSIC_API_MAX && !oom; di++)
+            local_music_scan_dir(DIRS[di], LOCS[di], 0, &jb, &cnt, &oom);
+        if (!oom && local_music_json_append(&jb, "]}") != 0) oom = 1;
+        if (oom) {
+            free(jb.buf);
+            return send_error(client_fd, 500, "OOM");
         }
-        len += snprintf(buf + len, cap - (size_t)len, "]}");
-        int rc = send_json(client_fd, 200, buf);
-        free(buf);
+        int rc = send_json(client_fd, 200, jb.buf);
+        free(jb.buf);
         return rc;
     }
 

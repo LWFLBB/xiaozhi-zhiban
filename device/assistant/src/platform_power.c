@@ -2133,26 +2133,30 @@ static int find_random_audio_in_dir(const char *cur_path, char *out_path, size_t
 
     DIR *d = opendir(dir);
     if (!d) return -1;
-    char items[64][160];
-    int cnt = 0;
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL && cnt < 64) {
-        if (!is_audio_file_name(ent->d_name)) continue;
-        snprintf(items[cnt], sizeof(items[cnt]), "%s", ent->d_name);
-        cnt++;
-    }
-    closedir(d);
-    if (cnt == 0) return -1;
     unsigned int seed = (unsigned int)getpid();
     struct timeval tv;
     gettimeofday(&tv, NULL);
     seed ^= (unsigned int)tv.tv_sec ^ (unsigned int)tv.tv_usec;
     seed = seed * 1103515245u + 12345u;
-    int pick = (int)((seed >> 16) % (unsigned int)cnt);
-    if (cnt > 1 && strcmp(items[pick], cur_base) == 0) {
-        pick = (pick + 1) % cnt;
+    /* 蓄水池抽样：全目录均匀随机，不再受固定 64 首上限限制 */
+    char pick[256] = {0};
+    int cnt = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (!is_audio_file_name(ent->d_name)) continue;
+        if (strcmp(ent->d_name, cur_base) == 0) continue;
+        cnt++;
+        seed = seed * 1103515245u + 12345u;
+        if (cnt == 1 || ((seed >> 16) % (unsigned int)cnt) == 0)
+            snprintf(pick, sizeof(pick), "%s", ent->d_name);
     }
-    snprintf(out_path, out_sz, "%s/%s", dir, items[pick]);
+    closedir(d);
+    if (cnt == 0) {
+        /* 目录中除当前曲目外没有其它音频：沿用原行为续播自身 */
+        snprintf(out_path, out_sz, "%s", cur_path);
+        return 0;
+    }
+    snprintf(out_path, out_sz, "%s/%s", dir, pick);
     return 0;
 }
 
