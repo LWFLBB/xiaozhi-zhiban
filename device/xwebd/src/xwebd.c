@@ -3269,7 +3269,14 @@ static int handle_license(int client_fd, const char *method, const char *body, i
         } else {
             snprintf(key, sizeof(key), "%s", req);
         }
-        if (!zb_verify_license_token(key, mid)) {
+        bool valid = zb_verify_license_token(key, mid);
+        if (!valid) {
+            /* 兼容早期旧固件按 ZB-XXXXXXXX (v1 仅 MAC) 签发的永久 Pro 激活码 */
+            char mid_v1[32];
+            zb_get_machine_id_v1(mid_v1, sizeof(mid_v1));
+            valid = zb_verify_license_token(key, mid_v1);
+        }
+        if (!valid) {
             return send_json(client_fd, 403, "{\"ok\":false,\"error\":\"授权码无效或与本机机器码不匹配\"}");
         }
         FILE *f = fopen(ZB_LICENSE_FILE ".tmp", "w");

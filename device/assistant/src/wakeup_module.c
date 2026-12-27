@@ -256,8 +256,12 @@ static int is_valid_single_wake_word(const char *s)
 /**
  * @brief 根据唤醒词声学特征推荐默认阈值
  *
- * wakeup.bin 的 filler.list 对高频字 xiao/bai/chang/hong 设置了 6.00 竞争惩罚（普通音节 4.00），
- * 导致 xiao zhi xiao zhi 等词在 0.15+ 阈值下需要明显提高嗓门。含此类音节或 >=4 音节自定义词默认取 0.13。
+ * 自定义词关闭了二次校验(DCHECK=0)，过低阈值(0.13~0.14)会导致环境人声/电视声频繁误唤醒。
+ * 结合音节数与 filler.list 竞争惩罚给出平衡值：
+ *  - 原厂「zhi ban zhi ban」(开启二次校验): 0.28
+ *  - 2~3 音节短词(误触风险高): 0.22
+ *  - 含高竞争惩罚音节(xiao/bai/chang/hong)的 4+ 音节词: 0.18
+ *  - 其他 4+ 音节词: 0.20
  */
 static const char *recommended_wake_thresh(const char *pinyin)
 {
@@ -279,9 +283,11 @@ static const char *recommended_wake_thresh(const char *pinyin)
         }
         tok = strtok_r(NULL, " ", &saveptr);
     }
-    if (has_high_filler || syl_cnt >= 4)
-        return "0.13";
-    return "0.14";
+    if (syl_cnt <= 3)
+        return "0.22";
+    if (has_high_filler)
+        return "0.18";
+    return "0.20";
 }
 
 /**
@@ -375,9 +381,9 @@ static int parse_thresh_milli(const char *s)
  *
  * 规则：
  *  - 阈值缺失或无法解析：回退推荐值
- *  - 非原厂自定义词：> 0.22 一律降到推荐值(0.13/0.14)，否则会出现"必须靠近大声喊才醒"
- *  - 原厂词「zhi ban zhi ban」：> 0.35 限幅回 0.28
- *  - 任意词 < 0.06 抬到 0.08，避免满屋误唤醒
+ *  - 任意词 < 0.06：抬到 0.08，避免满屋误唤醒
+ *  - 任意词 > 0.35：限幅回推荐值，避免彻底喊不醒
+ *  - 0.06 ~ 0.35 之间尊重用户手动配置（不再强压自定义词 > 0.22 回低阈值，方便防误触）
  *
  * @param word    生效的唤醒词（用于判断是否原厂词及声学特征）
  * @param in      输入阈值字符串（可为空/非法）
@@ -387,7 +393,6 @@ static int parse_thresh_milli(const char *s)
  */
 static int normalize_wake_thresh(const char *word, const char *in, char *out, size_t out_sz)
 {
-    int is_stock = (word && strcmp(word, "zhi ban zhi ban") == 0);
     const char *rec = recommended_wake_thresh(word);
     int tv = parse_thresh_milli(in);
 
@@ -401,17 +406,7 @@ static int normalize_wake_thresh(const char *word, const char *in, char *out, si
         snprintf(out, out_sz, "0.08");
         return (strcmp(in, "0.08") != 0);
     }
-    if (is_stock)
-    {
-        if (tv > 350)
-        {
-            snprintf(out, out_sz, "%s", rec);
-            return (strcmp(in, rec) != 0);
-        }
-        snprintf(out, out_sz, "%s", in);
-        return 0;
-    }
-    if (tv > 220)
+    if (tv > 350)
     {
         snprintf(out, out_sz, "%s", rec);
         return (strcmp(in, rec) != 0);
