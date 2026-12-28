@@ -3943,6 +3943,175 @@ static int handle_ota_confirm(int client_fd) {
     return send_json(client_fd, 200, "{\"ok\":true}");
 }
 
+static int ota_verify_file(const OtaTarget *t, const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    if (st.st_size < (off_t)t->min_sz || st.st_size > (off_t)t->max_sz) return -1;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    char head[512];
+    ssize_t hn = read(fd, head, sizeof(head) - 1);
+    close(fd);
+    if (hn < 4) return -1;
+    head[hn] = '\0';
+    if (t->is_elf) {
+        if (!(head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F')) return -1;
+    } else {
+        if (!strstr(head, "<!DOCTYPE") && !strstr(head, "<!doctype") && !strstr(head, "<html")) return -1;
+    }
+    return 1;
+}
+
+static int handle_ota_bundle(int client_fd, const char *query,
+                             int content_length, const char *body_read, int body_read_len) {
+    char expect_md5[64] = "";
+    char noreboot_s[8] = "";
+    ota_query_param(query, "md5", expect_md5, sizeof(expect_md5));
+    ota_query_param(query, "noreboot", noreboot_s, sizeof(noreboot_s));
+    ota_to_lower(expect_md5);
+    int noreboot = (noreboot_s[0] == '1');
+
+    if (content_length < 1024 || content_length > 6 * 1024 * 1024)
+        return send_error(client_fd, 400, "Invalid bundle size");
+    if (expect_md5[0] && !ota_is_hex32(expect_md5))
+        return send_error(client_fd, 400, "Invalid MD5 format");
+
+    mkdir(OTA_STAGE_DIR, 0755);
+    mkdir(OTA_BAK_DIR, 0755);
+    const char *pkg_path = OTA_STAGE_DIR "/ota.tar.gz.tmp";
+    const char *unpack_dir = OTA_STAGE_DIR "/unpacked";
+
+    int fd = open(pkg_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return send_error(client_fd, 500, "Cannot create bundle file");
+
+    char fbuf[4096];
+    int total = 0;
+    int from_sock = 0;
+    while (total < content_length) {
+        int n;
+        if (!from_sock && body_read && body_read_len > 0 && total < body_read_len) {
+            int avail = body_read_len - total;
+            int rem = content_length - total;
+            n = avail < rem ? avail : rem;
+            if (n > (int)sizeof(fbuf)) n = (int)sizeof(fbuf);
+            memcpy(fbuf, body_read + total, (size_t)n);
+        } else {
+            from_sock = 1;
+            int to_read = (int)sizeof(fbuf);
+            if (content_length - total < to_read) to_read = content_length - total;
+            n = (int)recv(client_fd, fbuf, (size_t)to_read, 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+        }
+        if (n > 0) {
+            if (write(fd, fbuf, (size_t)n) != n) {
+                close(fd); unlink(pkg_path);
+                return send_error(client_fd, 500, "Bundle write failed");
+            }
+            total += n;
+        }
+    }
+    fsync(fd);
+    close(fd);
+    if (total != content_length) {
+        unlink(pkg_path);
+        return send_error(client_fd, 400, "Incomplete bundle upload");
+    }
+
+    /* 校验 gzip 头 */
+    unsigned char gzh[2] = {0, 0};
+    int gfd = open(pkg_path, O_RDONLY);
+    if (gfd >= 0) { (void)read(gfd, gzh, 2); close(gfd); }
+    if (gzh[0] != 0x1f || gzh[1] != 0x8b) {
+        unlink(pkg_path);
+        return send_error(client_fd, 400, "Invalid tar.gz header");
+    }
+
+    /* 校验整包 MD5 */
+    char actual_md5[40] = "";
+    if (ota_file_md5(pkg_path, actual_md5, sizeof(actual_md5)) != 0) {
+        unlink(pkg_path);
+        return send_error(client_fd, 500, "Bundle MD5 calc failed");
+    }
+    if (expect_md5[0] && strcmp(actual_md5, expect_md5) != 0) {
+        unlink(pkg_path);
+        return send_error(client_fd, 400, "Bundle MD5 mismatch");
+    }
+
+    /* 解包到独立暂存目录 */
+    (void)system("rm -rf /mnt/udisk/.ota_stage/unpacked && mkdir -p /mnt/udisk/.ota_stage/unpacked");
+    if (system("tar -xzf /mnt/udisk/.ota_stage/ota.tar.gz.tmp -C /mnt/udisk/.ota_stage/unpacked 2>/dev/null") != 0) {
+        unlink(pkg_path);
+        (void)system("rm -rf /mnt/udisk/.ota_stage/unpacked");
+        return send_error(client_fd, 400, "Bundle extract failed");
+    }
+
+    /* 先全量校验，再备份并原子替换（避免半升级） */
+    int found = 0;
+    for (int i = 0; i < OTA_TARGET_COUNT; i++) {
+        char sp[256];
+        snprintf(sp, sizeof(sp), "%s/%s", unpack_dir, OTA_TARGETS[i].name);
+        int vr = ota_verify_file(&OTA_TARGETS[i], sp);
+        if (vr < 0) {
+            unlink(pkg_path);
+            (void)system("rm -rf /mnt/udisk/.ota_stage/unpacked");
+            return send_error(client_fd, 400, "Invalid file inside bundle");
+        }
+        if (vr == 1) found++;
+    }
+    if (found == 0) {
+        unlink(pkg_path);
+        (void)system("rm -rf /mnt/udisk/.ota_stage/unpacked");
+        return send_error(client_fd, 400, "No valid firmware files in bundle");
+    }
+
+    struct stat st;
+    int applied = 0;
+    char list[256] = "";
+    int lpos = 0;
+    for (int i = 0; i < OTA_TARGET_COUNT; i++) {
+        const OtaTarget *t = &OTA_TARGETS[i];
+        char sp[256], bp[256];
+        snprintf(sp, sizeof(sp), "%s/%s", unpack_dir, t->name);
+        snprintf(bp, sizeof(bp), "%s/%s.bak", OTA_BAK_DIR, t->name);
+        if (stat(sp, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (stat(t->dest, &st) == 0 && st.st_size > 0) {
+            if (ota_copy_atomic(t->dest, bp, t->mode) != 0) {
+                unlink(pkg_path);
+                (void)system("rm -rf /mnt/udisk/.ota_stage/unpacked");
+                return send_error(client_fd, 500, "Backup failed");
+            }
+        }
+        if (ota_copy_atomic(sp, t->dest, t->mode) != 0) {
+            unlink(pkg_path);
+            (void)system("rm -rf /mnt/udisk/.ota_stage/unpacked");
+            return send_error(client_fd, 500, "Apply swap failed");
+        }
+        lpos += snprintf(list + lpos, sizeof(list) - (size_t)lpos, "%s\"%s\"",
+                         applied ? "," : "", t->name);
+        applied++;
+    }
+
+    unlink(pkg_path);
+    (void)system("rm -rf /mnt/udisk/.ota_stage/unpacked");
+    int pfd = open(OTA_PENDING_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (pfd >= 0) {
+        const char *msg = "pending\n";
+        (void)write(pfd, msg, strlen(msg));
+        fsync(pfd);
+        close(pfd);
+    }
+    mark_graceful_reboot();
+    sync();
+
+    char resp[384];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"applied\":[%s],\"md5\":\"%s\",\"rebooting\":%s}",
+             list, actual_md5, noreboot ? "false" : "true");
+    int r = send_json(client_fd, 200, resp);
+    if (!noreboot) ota_schedule_reboot();
+    return r;
+}
+
 static int handle_request(int client_fd) {
     char req_buf[XWEBD_REQ_BUF_SIZE];
     int total = 0;
@@ -4046,6 +4215,8 @@ static int handle_request(int client_fd) {
         return handle_ota_rollback(client_fd, query);
     if (strcmp(method, "POST") == 0 && strcmp(path, "/api/ota/confirm") == 0)
         return handle_ota_confirm(client_fd);
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/ota/bundle") == 0)
+        return handle_ota_bundle(client_fd, query, content_length, body, body_received);
     if (strcmp(path, "/api/study/file") == 0)
         return handle_study_file(client_fd, method, query, content_length, body, body_received);
     if (strcmp(method, "POST") == 0 && strcmp(path, "/api/study/preview") == 0)
