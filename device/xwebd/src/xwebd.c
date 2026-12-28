@@ -3564,6 +3564,385 @@ static int handle_post_dz_pcstat(int client_fd, const char *body, int body_len) 
     return send_json(client_fd, 200, "{\"ok\":true}");
 }
 
+/* ===== 一键无线升级 (OTA)：白名单 + 流式校验 + MD5 + 备份与自动回滚 ===== */
+#define OTA_STAGE_DIR    "/mnt/udisk/.ota_stage"
+#define OTA_BAK_DIR      "/mnt/udisk/.ota_bak"
+#define OTA_PENDING_FILE "/var/upgrade/.ota_pending"
+
+typedef struct {
+    const char *name;
+    const char *dest;
+    size_t min_sz;
+    size_t max_sz;
+    mode_t mode;
+    int is_elf;
+} OtaTarget;
+
+static const OtaTarget OTA_TARGETS[] = {
+    { "launcher",    "/var/upgrade/launcher",      65536, 4 * 1024 * 1024, 0755, 1 },
+    { "sair",        "/var/upgrade/sair",          65536, 4 * 1024 * 1024, 0755, 1 },
+    { "xwebd",       "/var/upgrade/xwebd",         16384, 2 * 1024 * 1024, 0755, 1 },
+    { "studio.html", "/mnt/udisk/www/studio.html",  4096, 2 * 1024 * 1024, 0644, 0 },
+};
+#define OTA_TARGET_COUNT ((int)(sizeof(OTA_TARGETS) / sizeof(OTA_TARGETS[0])))
+
+static const OtaTarget *ota_find_target(const char *name) {
+    if (!name || !name[0]) return NULL;
+    for (int i = 0; i < OTA_TARGET_COUNT; i++) {
+        if (strcmp(OTA_TARGETS[i].name, name) == 0) return &OTA_TARGETS[i];
+    }
+    return NULL;
+}
+
+static int ota_query_param(const char *query, const char *key, char *out, size_t out_sz) {
+    if (!query || !key || !out || out_sz == 0) return 0;
+    size_t klen = strlen(key);
+    const char *p = query;
+    while (*p) {
+        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            p += klen + 1;
+            size_t i = 0;
+            while (*p && *p != '&' && i + 1 < out_sz) {
+                out[i++] = *p++;
+            }
+            out[i] = '\0';
+            return 1;
+        }
+        const char *amp = strchr(p, '&');
+        if (!amp) break;
+        p = amp + 1;
+    }
+    return 0;
+}
+
+static int ota_is_hex32(const char *s) {
+    if (!s || strlen(s) != 32) return 0;
+    for (int i = 0; i < 32; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            return 0;
+    }
+    return 1;
+}
+
+static void ota_to_lower(char *s) {
+    for (; s && *s; s++) {
+        if (*s >= 'A' && *s <= 'F') *s = (char)(*s - 'A' + 'a');
+    }
+}
+
+static int ota_file_md5(const char *path, char *out_hex, size_t out_sz) {
+    if (!path || !out_hex || out_sz < 33) return -1;
+    out_hex[0] = '\0';
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+    char cmd[320];
+    snprintf(cmd, sizeof(cmd), "md5sum '%s' 2>/dev/null", path);
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return -1;
+    char line[128] = {0};
+    int ok = 0;
+    if (fgets(line, sizeof(line), fp) && strlen(line) >= 32) {
+        memcpy(out_hex, line, 32);
+        out_hex[32] = '\0';
+        ota_to_lower(out_hex);
+        if (ota_is_hex32(out_hex)) ok = 1;
+    }
+    pclose(fp);
+    return ok ? 0 : -1;
+}
+
+static int ota_copy_atomic(const char *src, const char *dst, mode_t mode) {
+    int in_fd = open(src, O_RDONLY);
+    if (in_fd < 0) return -1;
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s.ota_tmp", dst);
+    int out_fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (out_fd < 0) {
+        close(in_fd);
+        return -1;
+    }
+    char buf[4096];
+    ssize_t n;
+    int err = 0;
+    while ((n = read(in_fd, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out_fd, buf + off, (size_t)(n - off));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                err = 1;
+                break;
+            }
+            off += w;
+        }
+        if (err) break;
+    }
+    if (n < 0) err = 1;
+    if (!err) {
+        fchmod(out_fd, mode);
+        fsync(out_fd);
+    }
+    close(in_fd);
+    close(out_fd);
+    if (err) {
+        unlink(tmp);
+        return -1;
+    }
+    if (rename(tmp, dst) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+static void ota_schedule_reboot(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        sleep(2);
+        sync();
+        execl("/bin/sh", "sh", "-c", "reboot 2>/dev/null || busybox reboot -f", (char *)NULL);
+        _exit(0);
+    }
+}
+
+static int handle_ota_status(int client_fd) {
+    char resp[2048];
+    int pos = 0;
+    struct stat st;
+    int pending = (stat(OTA_PENDING_FILE, &st) == 0);
+    int has_backup = 0;
+    for (int i = 0; i < OTA_TARGET_COUNT; i++) {
+        char bp[256];
+        snprintf(bp, sizeof(bp), "%s/%s.bak", OTA_BAK_DIR, OTA_TARGETS[i].name);
+        if (stat(bp, &st) == 0 && st.st_size > 0) { has_backup = 1; break; }
+    }
+    pos += snprintf(resp + pos, sizeof(resp) - (size_t)pos,
+                    "{\"ok\":true,\"version\":\"%s\",\"pending\":%s,\"has_backup\":%s,\"staged\":[",
+                    XWEBD_VERSION, pending ? "true" : "false", has_backup ? "true" : "false");
+    int sc = 0;
+    for (int i = 0; i < OTA_TARGET_COUNT; i++) {
+        char sp[256];
+        snprintf(sp, sizeof(sp), "%s/%s.new", OTA_STAGE_DIR, OTA_TARGETS[i].name);
+        if (stat(sp, &st) == 0 && st.st_size > 0) {
+            pos += snprintf(resp + pos, sizeof(resp) - (size_t)pos, "%s\"%s\"",
+                            sc++ ? "," : "", OTA_TARGETS[i].name);
+        }
+    }
+    pos += snprintf(resp + pos, sizeof(resp) - (size_t)pos, "],\"files\":{");
+    for (int i = 0; i < OTA_TARGET_COUNT; i++) {
+        const OtaTarget *t = &OTA_TARGETS[i];
+        long sz = 0;
+        char md5[40] = "";
+        if (stat(t->dest, &st) == 0) {
+            sz = (long)st.st_size;
+            ota_file_md5(t->dest, md5, sizeof(md5));
+        }
+        char bp[256];
+        snprintf(bp, sizeof(bp), "%s/%s.bak", OTA_BAK_DIR, t->name);
+        int bak = (stat(bp, &st) == 0 && st.st_size > 0);
+        pos += snprintf(resp + pos, sizeof(resp) - (size_t)pos,
+                        "%s\"%s\":{\"size\":%ld,\"md5\":\"%s\",\"has_bak\":%s}",
+                        i ? "," : "", t->name, sz, md5, bak ? "true" : "false");
+    }
+    pos += snprintf(resp + pos, sizeof(resp) - (size_t)pos, "}}");
+    return send_json(client_fd, 200, resp);
+}
+
+static int handle_ota_upload(int client_fd, const char *query,
+                             int content_length, const char *body_read, int body_read_len) {
+    char target_name[32] = "";
+    char expect_md5[64] = "";
+    ota_query_param(query, "target", target_name, sizeof(target_name));
+    ota_query_param(query, "md5", expect_md5, sizeof(expect_md5));
+    ota_to_lower(expect_md5);
+
+    const OtaTarget *t = ota_find_target(target_name);
+    if (!t) return send_error(client_fd, 400, "Invalid OTA target");
+    if (content_length < (int)t->min_sz || content_length > (int)t->max_sz)
+        return send_error(client_fd, 400, "Invalid file size for target");
+    if (expect_md5[0] && !ota_is_hex32(expect_md5))
+        return send_error(client_fd, 400, "Invalid MD5 format (expect 32 hex)");
+
+    mkdir(OTA_STAGE_DIR, 0755);
+    char tmp_path[256], new_path[256];
+    snprintf(tmp_path, sizeof(tmp_path), "%s/%s.tmp", OTA_STAGE_DIR, t->name);
+    snprintf(new_path, sizeof(new_path), "%s/%s.new", OTA_STAGE_DIR, t->name);
+
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, t->mode);
+    if (fd < 0) return send_error(client_fd, 500, "Cannot create stage file");
+
+    char fbuf[4096];
+    int total = 0;
+    int from_sock = 0;
+    while (total < content_length) {
+        int n;
+        if (!from_sock && body_read && body_read_len > 0 && total < body_read_len) {
+            int avail = body_read_len - total;
+            int rem = content_length - total;
+            n = avail < rem ? avail : rem;
+            if (n > (int)sizeof(fbuf)) n = (int)sizeof(fbuf);
+            memcpy(fbuf, body_read + total, (size_t)n);
+        } else {
+            from_sock = 1;
+            int to_read = (int)sizeof(fbuf);
+            if (content_length - total < to_read) to_read = content_length - total;
+            n = (int)recv(client_fd, fbuf, (size_t)to_read, 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+        }
+        if (n > 0) {
+            if (write(fd, fbuf, (size_t)n) != n) {
+                close(fd);
+                unlink(tmp_path);
+                return send_error(client_fd, 500, "Stage write failed");
+            }
+            total += n;
+        }
+    }
+    fsync(fd);
+    close(fd);
+
+    if (total != content_length) {
+        unlink(tmp_path);
+        return send_error(client_fd, 400, "Incomplete upload");
+    }
+
+    /* 基础格式校验：二进制必须为 ARM ELF，网页必须含 HTML 标记 */
+    int vfd = open(tmp_path, O_RDONLY);
+    if (vfd < 0) { unlink(tmp_path); return send_error(client_fd, 500, "Verify open failed"); }
+    char head[512];
+    ssize_t hn = read(vfd, head, sizeof(head) - 1);
+    close(vfd);
+    if (hn < 4) { unlink(tmp_path); return send_error(client_fd, 400, "File too short"); }
+    head[hn] = '\0';
+    if (t->is_elf) {
+        if (!(head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F')) {
+            unlink(tmp_path);
+            return send_error(client_fd, 400, "Invalid ELF binary header");
+        }
+    } else {
+        if (!strstr(head, "<!DOCTYPE") && !strstr(head, "<!doctype") && !strstr(head, "<html")) {
+            unlink(tmp_path);
+            return send_error(client_fd, 400, "Invalid HTML header");
+        }
+    }
+
+    char actual_md5[40] = "";
+    if (ota_file_md5(tmp_path, actual_md5, sizeof(actual_md5)) != 0) {
+        unlink(tmp_path);
+        return send_error(client_fd, 500, "MD5 calculation failed");
+    }
+    if (expect_md5[0] && strcmp(actual_md5, expect_md5) != 0) {
+        unlink(tmp_path);
+        return send_error(client_fd, 400, "MD5 mismatch");
+    }
+
+    if (rename(tmp_path, new_path) != 0) {
+        unlink(tmp_path);
+        return send_error(client_fd, 500, "Stage finalize failed");
+    }
+    sync();
+
+    char resp[256];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"target\":\"%s\",\"size\":%d,\"md5\":\"%s\"}",
+             t->name, total, actual_md5);
+    return send_json(client_fd, 200, resp);
+}
+
+static int handle_ota_apply(int client_fd, const char *query) {
+    char noreboot_s[8] = "";
+    int noreboot = (ota_query_param(query, "noreboot", noreboot_s, sizeof(noreboot_s)) && noreboot_s[0] == '1');
+    mkdir(OTA_BAK_DIR, 0755);
+
+    struct stat st;
+    int applied = 0;
+    char list[256] = "";
+    int lpos = 0;
+
+    for (int i = 0; i < OTA_TARGET_COUNT; i++) {
+        const OtaTarget *t = &OTA_TARGETS[i];
+        char new_path[256], bak_path[256];
+        snprintf(new_path, sizeof(new_path), "%s/%s.new", OTA_STAGE_DIR, t->name);
+        snprintf(bak_path, sizeof(bak_path), "%s/%s.bak", OTA_BAK_DIR, t->name);
+        if (stat(new_path, &st) != 0 || st.st_size < (off_t)t->min_sz) continue;
+
+        /* 先备份旧文件到 /mnt/udisk/.ota_bak/，不占用 /var/upgrade */
+        if (stat(t->dest, &st) == 0 && st.st_size > 0) {
+            if (ota_copy_atomic(t->dest, bak_path, t->mode) != 0)
+                return send_error(client_fd, 500, "Backup failed");
+        }
+        /* 再原子替换目标文件 */
+        if (ota_copy_atomic(new_path, t->dest, t->mode) != 0) {
+            return send_error(client_fd, 500, "Apply swap failed");
+        }
+        unlink(new_path);
+        lpos += snprintf(list + lpos, sizeof(list) - (size_t)lpos, "%s\"%s\"",
+                         applied ? "," : "", t->name);
+        applied++;
+    }
+    if (applied == 0)
+        return send_error(client_fd, 400, "No staged OTA files found");
+
+    int pfd = open(OTA_PENDING_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (pfd >= 0) {
+        const char *msg = "pending\n";
+        (void)write(pfd, msg, strlen(msg));
+        fsync(pfd);
+        close(pfd);
+    }
+    mark_graceful_reboot();
+    sync();
+
+    char resp[384];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"applied\":[%s],\"rebooting\":%s}",
+             list, noreboot ? "false" : "true");
+    int r = send_json(client_fd, 200, resp);
+    if (!noreboot) ota_schedule_reboot();
+    return r;
+}
+
+static int handle_ota_rollback(int client_fd, const char *query) {
+    char noreboot_s[8] = "";
+    int noreboot = (ota_query_param(query, "noreboot", noreboot_s, sizeof(noreboot_s)) && noreboot_s[0] == '1');
+
+    struct stat st;
+    int restored = 0;
+    char list[256] = "";
+    int lpos = 0;
+    for (int i = 0; i < OTA_TARGET_COUNT; i++) {
+        const OtaTarget *t = &OTA_TARGETS[i];
+        char bak_path[256];
+        snprintf(bak_path, sizeof(bak_path), "%s/%s.bak", OTA_BAK_DIR, t->name);
+        if (stat(bak_path, &st) != 0 || st.st_size < (off_t)t->min_sz) continue;
+        if (ota_copy_atomic(bak_path, t->dest, t->mode) != 0)
+            return send_error(client_fd, 500, "Rollback copy failed");
+        lpos += snprintf(list + lpos, sizeof(list) - (size_t)lpos, "%s\"%s\"",
+                         restored ? "," : "", t->name);
+        restored++;
+    }
+    if (restored == 0)
+        return send_error(client_fd, 404, "No OTA backup available");
+
+    unlink(OTA_PENDING_FILE);
+    mark_graceful_reboot();
+    sync();
+
+    char resp[384];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"restored\":[%s],\"rebooting\":%s}",
+             list, noreboot ? "false" : "true");
+    int r = send_json(client_fd, 200, resp);
+    if (!noreboot) ota_schedule_reboot();
+    return r;
+}
+
+static int handle_ota_confirm(int client_fd) {
+    unlink(OTA_PENDING_FILE);
+    sync();
+    return send_json(client_fd, 200, "{\"ok\":true}");
+}
+
 static int handle_request(int client_fd) {
     char req_buf[XWEBD_REQ_BUF_SIZE];
     int total = 0;
@@ -3657,6 +4036,16 @@ static int handle_request(int client_fd) {
         return handle_dz_config(client_fd, method, body, body_received);
     if (strcmp(method, "POST") == 0 && strcmp(path, "/api/dz/pcstat") == 0)
         return handle_post_dz_pcstat(client_fd, body, body_received);
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/api/ota/status") == 0)
+        return handle_ota_status(client_fd);
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/ota/upload") == 0)
+        return handle_ota_upload(client_fd, query, content_length, body, body_received);
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/ota/apply") == 0)
+        return handle_ota_apply(client_fd, query);
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/ota/rollback") == 0)
+        return handle_ota_rollback(client_fd, query);
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/ota/confirm") == 0)
+        return handle_ota_confirm(client_fd);
     if (strcmp(path, "/api/study/file") == 0)
         return handle_study_file(client_fd, method, query, content_length, body, body_received);
     if (strcmp(method, "POST") == 0 && strcmp(path, "/api/study/preview") == 0)

@@ -77,9 +77,31 @@ fi
 touch "$BOOT_HAPPENED"
 sync
 
-# --- 第2步：判断是否触发紧急回退 ---
+# --- 第2步：判断是否触发回退（优先 OTA 自动回滚，无备份才回退原厂） ---
 if [ "$count" -ge "$MAX_CRASHES" ]; then
     log_msg "EMERGENCY: $count consecutive short-lived boots (threshold: $MAX_CRASHES)"
+
+    if [ -f /var/upgrade/.ota_pending ] && [ -d /mnt/udisk/.ota_bak ]; then
+        ota_restored=0
+        for f in launcher sair xwebd; do
+            if [ -s "/mnt/udisk/.ota_bak/${f}.bak" ]; then
+                cp "/mnt/udisk/.ota_bak/${f}.bak" "/var/upgrade/${f}.ota_tmp" && chmod 755 "/var/upgrade/${f}.ota_tmp" && mv "/var/upgrade/${f}.ota_tmp" "/var/upgrade/${f}" && ota_restored=$((ota_restored + 1))
+            fi
+        done
+        if [ -s /mnt/udisk/.ota_bak/studio.html.bak ]; then
+            cp /mnt/udisk/.ota_bak/studio.html.bak /mnt/udisk/www/studio.html.ota_tmp && chmod 644 /mnt/udisk/www/studio.html.ota_tmp && mv /mnt/udisk/www/studio.html.ota_tmp /mnt/udisk/www/studio.html && ota_restored=$((ota_restored + 1))
+        fi
+        if [ "$ota_restored" -gt 0 ]; then
+            rm -f /var/upgrade/.ota_pending
+            echo 0 > "$CRASH_COUNT_FILE"
+            touch "$GRACEFUL_MARKER"
+            echo "OTA_ROLLBACK: crash_count=$count, restored=$ota_restored" >> "$RECOVERY_LOG"
+            sync
+            log_msg "OTA auto-rollback restored $ota_restored files, rebooting"
+            reboot 2>/dev/null || busybox reboot -f 2>/dev/null || true
+            exit 0
+        fi
+    fi
 
     # 回退原厂前先将独立 nand0p3 唤醒配置恢复为「智伴智伴」，防止回退原厂后因旧自定义词失聪
     # 必须在删除 /var/upgrade/sair 之前执行（否则下面 rm 后此调用永远不会生效）
@@ -153,7 +175,7 @@ sair_alive() {
 (
     sleep "$ALIVE_SECONDS"
     if sair_alive; then
-        rm -f /var/upgrade/.boot_nosair_count 2>/dev/null
+        rm -f /var/upgrade/.boot_nosair_count /var/upgrade/.ota_pending 2>/dev/null
         touch "$ALIVE_MARKER"
         sync
     else
