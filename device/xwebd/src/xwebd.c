@@ -3700,6 +3700,7 @@ static void ota_schedule_reboot(void) {
     pid_t pid = fork();
     if (pid == 0) {
         setsid();
+        for (int fd = 3; fd < 64; fd++) close(fd);
         sleep(2);
         sync();
         execl("/bin/sh", "sh", "-c", "reboot 2>/dev/null || busybox reboot -f", (char *)NULL);
@@ -4038,6 +4039,12 @@ static int handle_ota_bundle(int client_fd, const char *query,
         return send_error(client_fd, 400, "Bundle MD5 mismatch");
     }
 
+    /* 拦截路径穿越与绝对路径条目 */
+    if (system("tar -tzf /mnt/udisk/.ota_stage/ota.tar.gz.tmp 2>/dev/null | grep -qE '(^/|\\.\\./)'") == 0) {
+        unlink(pkg_path);
+        return send_error(client_fd, 400, "Unsafe path in bundle");
+    }
+
     /* 解包到独立暂存目录 */
     (void)system("rm -rf /mnt/udisk/.ota_stage/unpacked && mkdir -p /mnt/udisk/.ota_stage/unpacked");
     if (system("tar -xzf /mnt/udisk/.ota_stage/ota.tar.gz.tmp -C /mnt/udisk/.ota_stage/unpacked 2>/dev/null") != 0) {
@@ -4065,8 +4072,20 @@ static int handle_ota_bundle(int client_fd, const char *query,
         return send_error(client_fd, 400, "No valid firmware files in bundle");
     }
 
+    /* 预检 /var/upgrade 剩余空间（至少留 1.5 MB 给原子替换临时文件） */
+    struct statvfs vfs;
+    if (statvfs("/var/upgrade", &vfs) == 0) {
+        unsigned long long free_b = (unsigned long long)vfs.f_bavail * (unsigned long long)vfs.f_frsize;
+        if (free_b < 1536ULL * 1024ULL) {
+            unlink(pkg_path);
+            (void)system("rm -rf /mnt/udisk/.ota_stage/unpacked");
+            return send_error(client_fd, 507, "Insufficient /var/upgrade space");
+        }
+    }
+
     struct stat st;
     int applied = 0;
+    int swapped[OTA_TARGET_COUNT] = {0};
     char list[256] = "";
     int lpos = 0;
     for (int i = 0; i < OTA_TARGET_COUNT; i++) {
@@ -4077,16 +4096,29 @@ static int handle_ota_bundle(int client_fd, const char *query,
         if (stat(sp, &st) != 0 || !S_ISREG(st.st_mode)) continue;
         if (stat(t->dest, &st) == 0 && st.st_size > 0) {
             if (ota_copy_atomic(t->dest, bp, t->mode) != 0) {
+                for (int j = 0; j < i; j++) {
+                    if (!swapped[j]) continue;
+                    char rbp[256];
+                    snprintf(rbp, sizeof(rbp), "%s/%s.bak", OTA_BAK_DIR, OTA_TARGETS[j].name);
+                    (void)ota_copy_atomic(rbp, OTA_TARGETS[j].dest, OTA_TARGETS[j].mode);
+                }
                 unlink(pkg_path);
                 (void)system("rm -rf /mnt/udisk/.ota_stage/unpacked");
                 return send_error(client_fd, 500, "Backup failed");
             }
         }
         if (ota_copy_atomic(sp, t->dest, t->mode) != 0) {
+            for (int j = 0; j < i; j++) {
+                if (!swapped[j]) continue;
+                char rbp[256];
+                snprintf(rbp, sizeof(rbp), "%s/%s.bak", OTA_BAK_DIR, OTA_TARGETS[j].name);
+                (void)ota_copy_atomic(rbp, OTA_TARGETS[j].dest, OTA_TARGETS[j].mode);
+            }
             unlink(pkg_path);
             (void)system("rm -rf /mnt/udisk/.ota_stage/unpacked");
             return send_error(client_fd, 500, "Apply swap failed");
         }
+        swapped[i] = 1;
         lpos += snprintf(list + lpos, sizeof(list) - (size_t)lpos, "%s\"%s\"",
                          applied ? "," : "", t->name);
         applied++;
