@@ -2273,8 +2273,10 @@ static void *local_music_thread(void *arg)
             return NULL;
         }
         if (g_music_stop_req || gen != g_music_gen) break;
-        /* 在线故事临时文件仅单集播放，禁止扫描 /mnt/udisk/ 把旧缓存或提示音当下一首连播 */
-        if (strstr(cur_path, "/mnt/udisk/zb_story.") != NULL) break;
+        /* 在线故事临时文件与短音效仅单次播放，禁止扫描目录把下一首音效连播 */
+        if (strstr(cur_path, "/mnt/udisk/zb_story.") != NULL ||
+            strstr(cur_path, "/games_sfx/") != NULL ||
+            strstr(cur_path, "woodfish") != NULL) break;
 
         if (g_local_play_mode == 1) {
             continue; /* 单曲循环 */
