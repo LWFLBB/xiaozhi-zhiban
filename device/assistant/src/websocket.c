@@ -492,7 +492,7 @@ static void ws_handle_frame(websocket_t *ws, int opcode, const uint8_t *payload,
         ws->last_data_ms = ws_get_time_ms();
         break;
     case WS_OPCODE_PONG:
-        PLOG_D("WS", "收到Pong帧");
+        PLOG_I("WS", "收到Pong帧");
         ws->last_data_ms = ws_get_time_ms();
         break;
     case WS_OPCODE_CLOSE:
@@ -579,8 +579,10 @@ static int ws_process_recv_buffer(websocket_t *ws)
         {
             ws_handle_frame(ws, opcode, payload, (size_t)payload_len);
         }
-        else if (fin && opcode != 0 && ws->frag_len == 0)
+        else if (fin && opcode != 0)
         {
+            ws->frag_len = 0;
+            ws->frag_opcode = 0;
             ws_handle_frame(ws, opcode, payload, (size_t)payload_len);
         }
         else if (!fin && opcode != 0)
@@ -933,7 +935,7 @@ int websocket_poll(websocket_t *ws, int timeout_ms)
     /* 每25秒发送一次Ping保活 */
     if (now - ws->last_ping_ms > ws->ping_interval_ms)
     {
-        PLOG_D("WS", "发送Ping帧");
+        PLOG_I("WS", "发送Ping帧");
         ws_send_frame(ws, WS_OPCODE_PING, NULL, 0);
         ws->last_ping_ms = now;
     }
@@ -964,9 +966,21 @@ int websocket_poll(websocket_t *ws, int timeout_ms)
     }
 
     int n = ws_recv_raw(ws, ws->recv_buf + ws->recv_buf_len, avail);
+    if (n == 0)
+    {
+        PLOG_I("WS", "对端关闭连接 (n=0, recv_buf=%zu)", ws->recv_buf_len);
+        ws->connected = false;
+        if (ws->callbacks.on_disconnected)
+        {
+            ws->callbacks.on_disconnected(ws->callbacks.user_data);
+        }
+        return -1;
+    }
     if (n < 0 && n != -2)
     {
-        PLOG_W("WS", "接收错误，断开连接");
+        PLOG_W("WS", "接收错误，断开连接 (n=%d, err=%s, errno=%d, recv_buf=%zu)",
+               n, ws->secure ? tls_transport_get_error(&ws->tls) : strerror(errno),
+               errno, ws->recv_buf_len);
         ws->connected = false;
         if (ws->callbacks.on_disconnected)
         {
@@ -992,6 +1006,23 @@ int websocket_poll(websocket_t *ws, int timeout_ms)
                 eavail = WS_RECV_BUF_SIZE;
             }
             int en = ws_recv_raw(ws, ws->recv_buf + ws->recv_buf_len, eavail);
+            if (en == 0)
+            {
+                PLOG_I("WS", "对端关闭连接 (extra n=0, recv_buf=%zu)", ws->recv_buf_len);
+                ws->connected = false;
+                if (ws->callbacks.on_disconnected)
+                    ws->callbacks.on_disconnected(ws->callbacks.user_data);
+                return -1;
+            }
+            if (en < 0 && en != -2)
+            {
+                PLOG_W("WS", "接收错误，断开连接 (extra n=%d, err=%s, errno=%d, recv_buf=%zu)",
+                       en, tls_transport_get_error(&ws->tls), errno, ws->recv_buf_len);
+                ws->connected = false;
+                if (ws->callbacks.on_disconnected)
+                    ws->callbacks.on_disconnected(ws->callbacks.user_data);
+                return -1;
+            }
             if (en <= 0)
                 break;
             ws->recv_buf_len += en;

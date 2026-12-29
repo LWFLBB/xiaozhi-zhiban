@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 
@@ -652,9 +653,22 @@ int tls_transport_connect(tls_transport_t *tls, const char *host, int port)
 
     PLOG_I("TLS", "TLS握手完成, 耗时%lld ms", (long long)(tls_get_time_ms() - handshake_start));
 
-    /* 握手完成, 恢复常规 recv 超时 */
-    struct timeval rcv_timeout = {TLS_DATA_RCV_TIMEOUT_SEC, 0};
-    setsockopt(tls->sockfd, SOL_SOCKET, SO_RCVTIMEO, &rcv_timeout, sizeof(rcv_timeout));
+    /* 握手完成: 切为非阻塞模式 + TCP_NODELAY + TCP_KEEPALIVE
+     * 避免阻塞读在网络抖动时误报 -0x4C 断连，也避免写线程持 ssl_mutex 阻塞主循环 */
+    {
+        int fl = fcntl(tls->sockfd, F_GETFL, 0);
+        if (fl >= 0)
+            fcntl(tls->sockfd, F_SETFL, fl | O_NONBLOCK);
+        int one = 1;
+        setsockopt(tls->sockfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        setsockopt(tls->sockfd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef TCP_KEEPIDLE
+        int keep_idle = 15, keep_intvl = 5, keep_cnt = 3;
+        setsockopt(tls->sockfd, IPPROTO_TCP, TCP_KEEPIDLE, &keep_idle, sizeof(keep_idle));
+        setsockopt(tls->sockfd, IPPROTO_TCP, TCP_KEEPINTVL, &keep_intvl, sizeof(keep_intvl));
+        setsockopt(tls->sockfd, IPPROTO_TCP, TCP_KEEPCNT, &keep_cnt, sizeof(keep_cnt));
+#endif
+    }
 
     tls->connected = true;
     return 0;
@@ -787,7 +801,7 @@ int tls_transport_read(tls_transport_t *tls, uint8_t *data, size_t max_len)
         {
             return 0;
         }
-        snprintf(tls->error, sizeof(tls->error), "SSL读取失败: -0x%x", -ret);
+        snprintf(tls->error, sizeof(tls->error), "SSL读取失败: -0x%x (errno=%d)", -ret, errno);
         return -1;
     }
 

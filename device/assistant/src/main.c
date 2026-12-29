@@ -1433,10 +1433,21 @@ static void on_proto_disconnected(void *user_data)
     xiaozhi_state_t state = state_machine_get_state(&app->sm);
 
     /* 在活跃会话状态下断开，结束当前会话 */
-    if (state == kStateListening || state == kStateSpeaking)
+    if (state == kStateSpeaking)
     {
-        PLOG_I("PROTO", "云端在 %s 状态断开, 结束会话",
-               state_machine_get_state_name(state));
+        uint64_t since_ms = tts_prev_rx_ms ? (get_time_ms() - tts_prev_rx_ms) : 0;
+        PLOG_W("PROTO", "云端在 Speaking 状态断开 (收帧=%d 写失败=%d 最大帧间隔=%llums 距上帧=%llums), 等待尾音后结束会话",
+               tts_rx_frames, tts_write_fail, (unsigned long long)tts_max_gap_ms, (unsigned long long)since_ms);
+        if (app->player_initialized && app->player.playing)
+        {
+            audio_player_stop_with_wait(&app->player, true);
+        }
+        state_machine_transition(&app->sm, kStateCleaning);
+        return;
+    }
+    if (state == kStateListening)
+    {
+        PLOG_I("PROTO", "云端在 Listening 状态断开, 结束会话");
         state_machine_transition(&app->sm, kStateCleaning);
         return;
     }
@@ -3215,6 +3226,17 @@ int main(int argc, char *argv[])
     read_custom_ws_url(app->custom_ws_url, sizeof(app->custom_ws_url));
     if (app->custom_ws_url[0])
         PLOG_I("INIT", "自定义WS URL: %s", app->custom_ws_url);
+
+    /* 关闭 Realtek wlan_8189fs 深度省电(LPS)，防止语音播报途中网卡休眠导致 2~5s 断流 */
+    {
+        int pfd = open("/sys/module/wlan_8189fs/parameters/rtw_power_mgnt", O_WRONLY);
+        if (pfd >= 0)
+        {
+            write(pfd, "0", 1);
+            close(pfd);
+            PLOG_I("INIT", "已尝试关闭 wlan_8189fs rtw_power_mgnt (LPS=0)");
+        }
+    }
 
     /* 创建self-pipe用于子线程通知主循环 */
     if (pipe(app->self_pipe) == 0)
