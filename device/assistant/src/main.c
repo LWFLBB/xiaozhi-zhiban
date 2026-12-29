@@ -1842,6 +1842,18 @@ static void wake_reply_start(app_context_t *app)
  * @param arg app_context_t指针
  * @return NULL
  */
+/* 关闭 Realtek wlan_8189fs 深度省电(LPS)，防止语音播报时无线射频休眠导致丢包断流 */
+static void disable_wifi_lps(void)
+{
+    int pfd = open("/sys/module/wlan_8189fs/parameters/rtw_power_mgnt", O_WRONLY);
+    if (pfd >= 0)
+    {
+        write(pfd, "0", 1);
+        close(pfd);
+    }
+    system("/usr/sbin/iwpriv wlan0 pm_set lps=0 2>/dev/null; /usr/sbin/iw dev wlan0 set power_save off 2>/dev/null");
+}
+
 static void *connect_thread_func(void *arg)
 {
     app_context_t *app = (app_context_t *)arg;
@@ -1858,6 +1870,9 @@ static void *connect_thread_func(void *arg)
 
     PLOG_I("CONN", "连接线程启动 (唤醒后+%llums)",
            (unsigned long long)(get_time_ms() - app->session_start_ms));
+
+    /* 每次建连前兜底关闭网卡 LPS 省电（防止 Wi-Fi 重连后恢复 MAX LPS） */
+    disable_wifi_lps();
 
     /* 配置协议参数 */
     protocol_config_t proto_config;
@@ -3228,15 +3243,8 @@ int main(int argc, char *argv[])
         PLOG_I("INIT", "自定义WS URL: %s", app->custom_ws_url);
 
     /* 关闭 Realtek wlan_8189fs 深度省电(LPS)，防止语音播报途中网卡休眠导致 2~5s 断流 */
-    {
-        int pfd = open("/sys/module/wlan_8189fs/parameters/rtw_power_mgnt", O_WRONLY);
-        if (pfd >= 0)
-        {
-            write(pfd, "0", 1);
-            close(pfd);
-            PLOG_I("INIT", "已尝试关闭 wlan_8189fs rtw_power_mgnt (LPS=0)");
-        }
-    }
+    disable_wifi_lps();
+    PLOG_I("INIT", "已执行关闭 wlan_8189fs LPS 省电");
 
     /* 创建self-pipe用于子线程通知主循环 */
     if (pipe(app->self_pipe) == 0)
