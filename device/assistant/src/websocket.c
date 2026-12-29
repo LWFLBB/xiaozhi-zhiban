@@ -191,6 +191,9 @@ static int ws_poll_raw(websocket_t *ws, int timeout_ms)
     if (!ws || ws->sockfd < 0)
         return -1;
 
+    if (ws->secure && tls_transport_bytes_avail(&ws->tls) > 0)
+        return 1;
+
     struct pollfd pfd;
     pfd.fd = ws->sockfd;
     pfd.events = POLLIN;
@@ -520,6 +523,7 @@ static int ws_process_recv_buffer(websocket_t *ws)
             break;
 
         /* 解析帧头基本信息 */
+        bool fin = (buf[consumed] & 0x80) != 0;
         int opcode = buf[consumed] & 0x0F;
         bool masked = (buf[consumed + 1] & 0x80) != 0;
         uint64_t payload_len = buf[consumed + 1] & 0x7F;
@@ -570,8 +574,56 @@ static int ws_process_recv_buffer(websocket_t *ws)
             }
         }
 
-        /* 处理解析出的帧 */
-        ws_handle_frame(ws, opcode, payload, (size_t)payload_len);
+        /* 处理解析出的帧（支持分片重组） */
+        if (opcode >= 0x08)
+        {
+            ws_handle_frame(ws, opcode, payload, (size_t)payload_len);
+        }
+        else if (fin && opcode != 0 && ws->frag_len == 0)
+        {
+            ws_handle_frame(ws, opcode, payload, (size_t)payload_len);
+        }
+        else if (!fin && opcode != 0)
+        {
+            ws->frag_opcode = opcode;
+            ws->frag_len = 0;
+            if (payload_len <= WS_RECV_BUF_SIZE)
+            {
+                memcpy(ws->frag_buf, payload, (size_t)payload_len);
+                ws->frag_len = (size_t)payload_len;
+            }
+            else
+            {
+                PLOG_W("WS", "分片首帧过大 (%llu)，丢弃", (unsigned long long)payload_len);
+                ws->frag_opcode = 0;
+            }
+        }
+        else if (opcode == 0)
+        {
+            if (ws->frag_opcode != 0)
+            {
+                if (ws->frag_len + payload_len <= WS_RECV_BUF_SIZE)
+                {
+                    memcpy(ws->frag_buf + ws->frag_len, payload, (size_t)payload_len);
+                    ws->frag_len += (size_t)payload_len;
+                    if (fin)
+                    {
+                        int fop = ws->frag_opcode;
+                        size_t flen = ws->frag_len;
+                        ws->frag_opcode = 0;
+                        ws->frag_len = 0;
+                        ws_handle_frame(ws, fop, ws->frag_buf, flen);
+                    }
+                }
+                else
+                {
+                    PLOG_W("WS", "分片重组缓冲溢出 (%zu+%llu)，丢弃整帧",
+                           ws->frag_len, (unsigned long long)payload_len);
+                    ws->frag_opcode = 0;
+                    ws->frag_len = 0;
+                }
+            }
+        }
         consumed += header_size + payload_len;
     }
 
@@ -763,6 +815,8 @@ bool websocket_connect(websocket_t *ws)
 
     ws->connected = true;
     ws->recv_buf_len = 0;
+    ws->frag_len = 0;
+    ws->frag_opcode = 0;
     ws->last_ping_ms = ws_get_time_ms();
     ws->last_data_ms = ws_get_time_ms();
 
@@ -809,6 +863,8 @@ void websocket_disconnect(websocket_t *ws)
 
     ws->sockfd = -1;
     ws->recv_buf_len = 0;
+    ws->frag_len = 0;
+    ws->frag_opcode = 0;
 
     PLOG_I("WS", "已断开连接");
 }
@@ -922,6 +978,25 @@ int websocket_poll(websocket_t *ws, int timeout_ms)
     {
         ws->recv_buf_len += n;
         ws_process_recv_buffer(ws);
+
+        /* 排空 mbedTLS 内部已解密但尚未取出的剩余字节 */
+        for (int extra = 0; extra < 8 && ws->connected && ws->secure; extra++)
+        {
+            if (tls_transport_bytes_avail(&ws->tls) == 0)
+                break;
+            size_t eavail = WS_RECV_BUF_SIZE - ws->recv_buf_len;
+            if (eavail == 0)
+            {
+                PLOG_W("WS", "接收缓冲区已满，丢弃数据");
+                ws->recv_buf_len = 0;
+                eavail = WS_RECV_BUF_SIZE;
+            }
+            int en = ws_recv_raw(ws, ws->recv_buf + ws->recv_buf_len, eavail);
+            if (en <= 0)
+                break;
+            ws->recv_buf_len += en;
+            ws_process_recv_buffer(ws);
+        }
     }
 
     return 1;

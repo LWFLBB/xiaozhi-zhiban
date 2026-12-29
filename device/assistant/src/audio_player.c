@@ -214,11 +214,13 @@ int audio_player_start(audio_player_t *player)
 
     pthread_mutex_lock(&player->mutex);
 
+    int need_preroll = 0;
     if (player->pending_close && player->track_handle)
     {
         audio_track_play(player->track_handle);
         player->track_open = true;
         player->pending_close = false;
+        need_preroll = 1;
         PLOG_I("PLAYER", "延迟关闭轨道已恢复播放 (免重建)");
     }
     else if (!player->track_open)
@@ -228,12 +230,39 @@ int audio_player_start(audio_player_t *player)
             pthread_mutex_unlock(&player->mutex);
             return -1;
         }
+        need_preroll = 1;
+    }
+    else if (player->track_handle && player->playing)
+    {
+        /* 已在播放中：避免重复 flush 冲掉已入轨的句首/段间音频 */
+        pthread_mutex_unlock(&player->mutex);
+        return 0;
     }
     else if (player->track_handle)
     {
-        audio_track_flush(player->track_handle);
         audio_track_play(player->track_handle);
-        PLOG_I("PLAYER", "轨道已刷新并重启播放 (防underrun)");
+        need_preroll = 1;
+        PLOG_I("PLAYER", "轨道已重启播放");
+    }
+
+    if (need_preroll && player->track_handle && player->s32_buf)
+    {
+        /* 写入 60ms 静音 pre-roll，避免硬件功放/DAC 唤醒吃掉句首 1~2 个字 */
+        int silent_rem = (player->sample_rate * 60) / 1000;
+        memset(player->s32_buf, 0, S32_BUF_SAMPLES * sizeof(int32_t));
+        while (silent_rem > 0)
+        {
+            int chunk = silent_rem > S32_BUF_SAMPLES ? S32_BUF_SAMPLES : silent_rem;
+            audio_track_write_params_t params;
+            memset(&params, 0, sizeof(params));
+            params.channel_data[0] = player->s32_buf;
+            params.num_channels = player->channels;
+            params.num_samples = chunk;
+            params.shift_bits = 0;
+            if (audio_track_write_data(player->track_handle, &params) != 0)
+                break;
+            silent_rem -= chunk;
+        }
     }
 
     player->playing = true;
@@ -276,13 +305,13 @@ int audio_player_stop_with_wait(audio_player_t *player, bool wait_for_completion
     {
         pthread_mutex_unlock(&player->mutex);
 
-        /* 轮询等待轨道播放完成（最多2秒） */
+        /* 等待轨道尾音播完（上限 700ms，aborted 或轨道关闭时立即退出） */
         PLOG_I("PLAYER", "等待播放完成...");
-        for (int i = 0; i < 100; i++)
+        for (int i = 0; i < 35; i++)
         {
             usleep(20000);
             pthread_mutex_lock(&player->mutex);
-            if (!player->track_open || !player->track_handle)
+            if (player->aborted || !player->track_open || !player->track_handle)
             {
                 pthread_mutex_unlock(&player->mutex);
                 break;
@@ -351,10 +380,20 @@ static int write_s16_to_track_locked(audio_player_t *player, const int16_t *samp
         params.num_samples = chunk;
         params.shift_bits = 0;
 
-        int ret = audio_track_write_data(player->track_handle, &params);
+        int ret = -1;
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            if (player->aborted || !player->playing)
+                return -1;
+            ret = audio_track_write_data(player->track_handle, &params);
+            if (ret == 0)
+                break;
+            if (attempt < 3)
+                usleep(10000);
+        }
         if (ret != 0)
         {
-            PLOG_W("PLAYER", "audio_track_write_data 写入失败: %d", ret);
+            PLOG_W("PLAYER", "audio_track_write_data 写入失败(已重试): %d", ret);
             return ret;
         }
 

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <pthread.h>
 
 #define TLS_MAX_HOST_LEN 128
 #define TLS_MAX_ERROR_LEN 256
@@ -31,6 +32,8 @@ typedef struct {
     void *net_ctx;
     bool ssl_initialized;
     volatile int aborted;   /* 外部置1时连接流程尽快走失败路径返回 */
+    pthread_mutex_t ssl_mutex;
+    bool ssl_mutex_inited;
 } tls_transport_t;
 
 int tls_transport_init(tls_transport_t *tls);
@@ -40,6 +43,7 @@ void tls_transport_disconnect(tls_transport_t *tls);
 int tls_transport_write(tls_transport_t *tls, const uint8_t *data, size_t len);
 int tls_transport_read(tls_transport_t *tls, uint8_t *data, size_t max_len);
 int tls_transport_poll(tls_transport_t *tls, int timeout_ms);
+size_t tls_transport_bytes_avail(tls_transport_t *tls);
 bool tls_transport_is_connected(tls_transport_t *tls);
 const char* tls_transport_get_error(tls_transport_t *tls);
 

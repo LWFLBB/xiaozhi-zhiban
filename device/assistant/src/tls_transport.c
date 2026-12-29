@@ -180,6 +180,8 @@ int tls_transport_init(tls_transport_t *tls)
 
     memset(tls, 0, sizeof(tls_transport_t));
     tls->sockfd = -1;
+    pthread_mutex_init(&tls->ssl_mutex, NULL);
+    tls->ssl_mutex_inited = true;
 
     /* 分配mbedTLS各组件内存 */
     tls->ssl_ctx = calloc(1, sizeof(mbedtls_ssl_context));
@@ -279,6 +281,12 @@ void tls_transport_destroy(tls_transport_t *tls)
     free(tls->entropy);
     free(tls->ctr_drbg);
     free(tls->net_ctx);
+
+    if (tls->ssl_mutex_inited)
+    {
+        pthread_mutex_destroy(&tls->ssl_mutex);
+        tls->ssl_mutex_inited = false;
+    }
 
     memset(tls, 0, sizeof(tls_transport_t));
     tls->sockfd = -1;
@@ -664,12 +672,16 @@ void tls_transport_disconnect(tls_transport_t *tls)
     if (!tls)
         return;
 
-    /* 发送TLS关闭通知 */
+    /* 发送TLS关闭通知（与 read/write 互斥，避免并发操作 mbedtls_ssl_context） */
+    if (tls->ssl_mutex_inited)
+        pthread_mutex_lock(&tls->ssl_mutex);
     if (tls->connected && tls->ssl_ctx)
     {
         mbedtls_ssl_close_notify((mbedtls_ssl_context *)tls->ssl_ctx);
         tls->connected = false;
     }
+    if (tls->ssl_mutex_inited)
+        pthread_mutex_unlock(&tls->ssl_mutex);
 
     /* 关闭TCP套接字 */
     if (tls->sockfd >= 0)
@@ -700,8 +712,18 @@ int tls_transport_write(tls_transport_t *tls, const uint8_t *data, size_t len)
 
     while (total_sent < len)
     {
+        if (tls->ssl_mutex_inited)
+            pthread_mutex_lock(&tls->ssl_mutex);
+        if (!tls->connected || !tls->ssl_ctx)
+        {
+            if (tls->ssl_mutex_inited)
+                pthread_mutex_unlock(&tls->ssl_mutex);
+            return -1;
+        }
         int ret = mbedtls_ssl_write((mbedtls_ssl_context *)tls->ssl_ctx,
                                     data + total_sent, len - total_sent);
+        if (tls->ssl_mutex_inited)
+            pthread_mutex_unlock(&tls->ssl_mutex);
         if (ret < 0)
         {
             if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE)
@@ -743,7 +765,17 @@ int tls_transport_read(tls_transport_t *tls, uint8_t *data, size_t max_len)
     if (!tls || !data || !tls->connected)
         return -1;
 
+    if (tls->ssl_mutex_inited)
+        pthread_mutex_lock(&tls->ssl_mutex);
+    if (!tls->connected || !tls->ssl_ctx)
+    {
+        if (tls->ssl_mutex_inited)
+            pthread_mutex_unlock(&tls->ssl_mutex);
+        return -1;
+    }
     int ret = mbedtls_ssl_read((mbedtls_ssl_context *)tls->ssl_ctx, data, max_len);
+    if (tls->ssl_mutex_inited)
+        pthread_mutex_unlock(&tls->ssl_mutex);
     if (ret < 0)
     {
         if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE)
@@ -760,6 +792,20 @@ int tls_transport_read(tls_transport_t *tls, uint8_t *data, size_t max_len)
     }
 
     return ret;
+}
+
+size_t tls_transport_bytes_avail(tls_transport_t *tls)
+{
+    if (!tls || !tls->connected || !tls->ssl_ctx)
+        return 0;
+    if (tls->ssl_mutex_inited)
+        pthread_mutex_lock(&tls->ssl_mutex);
+    size_t avail = (tls->connected && tls->ssl_ctx)
+                       ? mbedtls_ssl_get_bytes_avail((mbedtls_ssl_context *)tls->ssl_ctx)
+                       : 0;
+    if (tls->ssl_mutex_inited)
+        pthread_mutex_unlock(&tls->ssl_mutex);
+    return avail;
 }
 
 /**

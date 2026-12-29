@@ -259,7 +259,8 @@ static void subtitle_set(int type, const char *text)
         sair_subtitle_clear();
     }
 
-    PLOG_I("SUB", "字幕更新: type=%d text='%.64s'", type, text ? text : "");
+    int log_bytes = text ? utf8_prefix_bytes(text, 80) : 0;
+    PLOG_I("SUB", "字幕更新: type=%d text='%.*s'", type, log_bytes, text ? text : "");
 }
 
 static void subtitle_clear(void)
@@ -1077,6 +1078,10 @@ static void *recorder_thread_func(void *arg)
  * @param user_data 用户数据，传入app_context_t指针
  */
 static int tts_audio_count = 0;
+static int tts_rx_frames = 0;
+static int tts_write_fail = 0;
+static uint64_t tts_prev_rx_ms = 0;
+static uint64_t tts_max_gap_ms = 0;
 
 static void on_proto_audio(audio_packet_t *packet, void *user_data)
 {
@@ -1093,9 +1098,19 @@ static void on_proto_audio(audio_packet_t *packet, void *user_data)
         return;
     }
 
+    uint64_t now_rx = get_time_ms();
+    if (tts_prev_rx_ms > 0 && now_rx >= tts_prev_rx_ms)
+    {
+        uint64_t gap = now_rx - tts_prev_rx_ms;
+        if (gap > tts_max_gap_ms)
+            tts_max_gap_ms = gap;
+    }
+    tts_prev_rx_ms = now_rx;
+    tts_rx_frames++;
+
     xiaozhi_state_t state = state_machine_get_state(&app->sm);
 
-    app->last_tts_audio_ms = get_time_ms();
+    app->last_tts_audio_ms = now_rx;
 
     if (state == kStateListening || state == kStateConnecting)
     {
@@ -1117,10 +1132,14 @@ static void on_proto_audio(audio_packet_t *packet, void *user_data)
     if (state == kStateSpeaking)
     {
         int ret = audio_player_write_opus(&app->player, packet->payload, packet->payload_size, packet->timestamp);
-        if (ret != 0 && tts_audio_count <= 10)
+        if (ret != 0)
         {
-            PLOG_W("PROTO", "audio_player_write_opus 失败: ret=%d (#%d, size=%d)",
-                   ret, tts_audio_count, packet->payload_size);
+            tts_write_fail++;
+            if (tts_write_fail <= 50)
+            {
+                PLOG_W("PROTO", "audio_player_write_opus 失败: ret=%d (fail#%d, frame#%d, size=%d)",
+                       ret, tts_write_fail, tts_rx_frames, packet->payload_size);
+            }
         }
     }
 }
@@ -1228,13 +1247,21 @@ static void on_proto_json(const char *json, size_t len, void *user_data)
             }
             else
             {
+                tts_rx_frames = 0;
+                tts_write_fail = 0;
+                tts_prev_rx_ms = 0;
+                tts_max_gap_ms = 0;
                 app->player.aborted = false;
-                audio_player_reset_decoder(&app->player);
                 if (cur != kStateSpeaking)
                 {
+                    audio_player_reset_decoder(&app->player);
                     state_machine_transition(&app->sm, kStateSpeaking);
+                    audio_player_start(&app->player);
                 }
-                audio_player_start(&app->player);
+                else if (!app->player.playing)
+                {
+                    audio_player_start(&app->player);
+                }
             }
         }
         else if (strcmp(state_str, "stop") == 0)
@@ -1246,8 +1273,9 @@ static void on_proto_json(const char *json, size_t len, void *user_data)
             else
             {
                 PLOG_I("PROTO", "TTS 结束 (正常完成)");
-                bool wait_play = (app->listening_mode != LISTENING_MODE_REALTIME);
-                audio_player_stop_with_wait(&app->player, wait_play);
+                PLOG_I("PROTO", "TTS 结束统计: 收帧=%d 写失败=%d 最大帧间隔=%llums",
+                       tts_rx_frames, tts_write_fail, (unsigned long long)tts_max_gap_ms);
+                audio_player_stop_with_wait(&app->player, true);
                 /* 打字机兜底完成(末句音频播完后整句必然显示完), 并安排延迟清屏 */
                 subtitle_finish_typing();
                 subtitle_schedule_hide(SUBTITLE_HIDE_MS);
@@ -1262,7 +1290,8 @@ static void on_proto_json(const char *json, size_t len, void *user_data)
         {
             char tts_text[SUBTITLE_MAX_LEN] = {0};
             proto_find_json_str(json, len, "text", tts_text, sizeof(tts_text));
-            PLOG_I("PROTO", "TTS sentence_start: text='%.64s'", tts_text);
+            int log_bytes = utf8_prefix_bytes(tts_text, 80);
+            PLOG_I("PROTO", "TTS sentence_start: text='%.*s'", log_bytes, tts_text);
             if (tts_text[0])
             {
                 subtitle_set(SUBTITLE_TYPE_TTS, tts_text);
@@ -2369,6 +2398,14 @@ static void on_state_changed(xiaozhi_state_t from, xiaozhi_state_t to, void *use
         }
         else
         {
+            if (app->recorder_initialized && audio_recorder_module_is_sending(&app->recorder_mod))
+            {
+                audio_recorder_module_stop_sending(&app->recorder_mod);
+            }
+            if (app->proto_initialized)
+            {
+                protocol_handler_clear_send_queue(&app->proto);
+            }
             if (app->wakeup.started && !wakeup_is_feed_active(&app->wakeup))
             {
                 wakeup_resume_feed(&app->wakeup);
@@ -3472,15 +3509,25 @@ int main(int argc, char *argv[])
             state_machine_transition(&app->sm, kStateIdle);
         }
 
+        int proto_active = 0;
         if (app->proto_initialized)
         {
             if (protocol_handler_is_connected(&app->proto))
             {
-                protocol_handler_poll(&app->proto, 10);
+                if (protocol_handler_poll(&app->proto, 10) > 0)
+                {
+                    proto_active = 1;
+                    for (int drain = 0; drain < 16 && protocol_handler_is_connected(&app->proto); drain++)
+                    {
+                        if (protocol_handler_poll(&app->proto, 0) <= 0)
+                            break;
+                    }
+                }
             }
             else if (app->proto.connected)
             {
-                protocol_handler_poll(&app->proto, 50);
+                if (protocol_handler_poll(&app->proto, 50) > 0)
+                    proto_active = 1;
             }
         }
 
@@ -3800,7 +3847,9 @@ int main(int argc, char *argv[])
 
         {
             xiaozhi_state_t cur_state = state_machine_get_state(&app->sm);
-            int poll_ms = (cur_state == kStateListening || cur_state == kStateSpeaking || cur_state == kStateConnecting) ? 50 : 200;
+            int poll_ms = proto_active ? 0
+                        : (cur_state == kStateSpeaking ? 5
+                        : ((cur_state == kStateListening || cur_state == kStateConnecting) ? 20 : 200));
             struct pollfd pfd;
             pfd.fd = app->self_pipe[0];
             pfd.events = POLLIN;

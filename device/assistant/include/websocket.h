@@ -50,6 +50,10 @@ typedef struct {
     uint8_t recv_buf[WS_RECV_BUF_SIZE];
     size_t recv_buf_len;
 
+    uint8_t frag_buf[WS_RECV_BUF_SIZE];
+    size_t frag_len;
+    int frag_opcode;
+
     pthread_mutex_t send_mutex;
 
     uint64_t last_ping_ms;
