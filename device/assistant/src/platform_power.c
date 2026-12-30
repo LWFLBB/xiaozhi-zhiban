@@ -2204,8 +2204,11 @@ static void *local_music_thread(void *arg)
                     gettimeofday(&tv_prev, NULL);
                     int prev_cur = -1, stagnant = 0;
                     int tick = 0;
-                    for (int i = 0; i < 7200 && !g_music_stop_req && gen == g_music_gen; i++) {
-                        usleep(250 * 1000);
+                    int is_short_sfx = (strstr(cur_path, "/games_sfx/") != NULL);
+                    int poll_us = is_short_sfx ? (50 * 1000) : (250 * 1000);
+                    int max_loops = is_short_sfx ? 50 : 7200;
+                    for (int i = 0; i < max_loops && !g_music_stop_req && gen == g_music_gen; i++) {
+                        usleep(poll_us);
                         if (g_music_stop_req || gen != g_music_gen) break;
 
                         struct timeval tv_now;
@@ -2247,15 +2250,22 @@ static void *local_music_thread(void *arg)
                             int tot = s_f_total(mp);
                             if (tot > 0) g_local_total_ms = (tot < 1200) ? tot * 1000 : tot;
                         }
-                        if (++tick % 2 == 0) {
+                        if (!is_short_sfx && ++tick % 2 == 0) {
                             local_music_write_status(1);
                         }
+
+                        if (is_short_sfx && g_local_total_ms > 0 && g_local_cur_ms >= g_local_total_ms + 120)
+                            break;
 
                         if (!s_f_cur) continue;
                         int cur = s_f_cur(mp);
                         stagnant = (cur == prev_cur) ? stagnant + 1 : 0;
                         prev_cur = cur;
-                        if (stagnant >= 8 && (cur > 0 || i >= 20)) break;
+                        if (is_short_sfx) {
+                            if (stagnant >= 6 && (cur > 0 || i >= 16)) break;
+                        } else {
+                            if (stagnant >= 8 && (cur > 0 || i >= 20)) break;
+                        }
                     }
                     s_f_stop(mp);
                 }

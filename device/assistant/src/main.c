@@ -3044,6 +3044,21 @@ static int wait_for_network(int timeout_sec)
 
 int main(int argc, char *argv[])
 {
+    /* 兜底确保标准描述符 0/1/2 已打开，防止任何守护父进程关闭 0/1/2 后导致日志文件或 IPC 套接字占用 1/2 */
+    {
+        for (int sfd = 0; sfd <= 2; sfd++)
+        {
+            if (fcntl(sfd, F_GETFD) < 0)
+            {
+                int nfd = open("/dev/null", O_RDWR);
+                if (nfd >= 0 && nfd != sfd)
+                {
+                    dup2(nfd, sfd);
+                    close(nfd);
+                }
+            }
+        }
+    }
     /* 进程启动第 0ms 先忽略 SIGUSR1，防止初始化完成前收到唤醒信号被默认动作终止；
      * 稍后 setup_signals() 会安装正式 sigusr1_handler */
     signal(SIGUSR1, SIG_IGN);
@@ -3802,28 +3817,33 @@ int main(int argc, char *argv[])
             do_hot_update(app);
         }
 
-        /* 联网后自动补跑 wakeup_init:
-         * 原厂 libupg.so 的 _get_service_license() 首行即检查 Wi-Fi 状态，
-         * 若首次开机 6 秒内 Wi-Fi 尚未拿到 IP 且本机暂无 .saveprofile.cache，
-         * 开机首次 wakeup_init 会失败。一旦后续 Wi-Fi 连上，立即自动重试唤醒初始化！ */
+        /* 唤醒自愈补跑 wakeup_init:
+         * 若冷启动瞬间硬件服务尚未就绪或待联网拉取授权导致开机首次 wakeup_init 失败，
+         * 在 Idle/Activating 空闲态按阶梯退避自动补跑（前 4 次每 3s，后 4 次每 10s），成功后立即开启唤醒检测！ */
         if (!app->wakeup.initialized)
         {
             static uint64_t s_last_wakeup_retry_ms = 0;
             static int s_wakeup_retry_cnt = 0;
-            uint64_t now_ms = get_time_ms();
-            if (s_wakeup_retry_cnt < 5 &&
-                (s_last_wakeup_retry_ms == 0 || now_ms - s_last_wakeup_retry_ms >= 3000) &&
-                check_network())
+            xiaozhi_state_t w_st = state_machine_get_state(&app->sm);
+            if ((w_st == kStateIdle || w_st == kStateActivating) && s_wakeup_retry_cnt < 8)
             {
-                s_last_wakeup_retry_ms = now_ms;
-                s_wakeup_retry_cnt++;
-                PLOG_I("WAKEUP", "检测到 Wi-Fi 已联网，自动补跑 wakeup_init (第 %d/5 次)...", s_wakeup_retry_cnt);
-                int wret = wakeup_init(&app->wakeup, &app->audio_disp, on_wakeup_event, app);
-                PLOG_I("WAKEUP", "联网后补跑 wakeup_init 返回值=%d", wret);
-                if (wret == 0)
+                uint64_t now_ms = get_time_ms();
+                uint64_t interval_ms = (s_wakeup_retry_cnt < 4) ? 3000ULL : 10000ULL;
+                if (s_last_wakeup_retry_ms == 0)
+                    s_last_wakeup_retry_ms = now_ms;
+                else if (now_ms - s_last_wakeup_retry_ms >= interval_ms &&
+                         (s_wakeup_retry_cnt == 0 || check_network()))
                 {
-                    app->wakeup_cooldown_done = 0;
-                    app->state_enter_time_ms = now_ms;
+                    s_last_wakeup_retry_ms = now_ms;
+                    s_wakeup_retry_cnt++;
+                    PLOG_I("WAKEUP", "后台自愈补跑 wakeup_init (第 %d/8 次)...", s_wakeup_retry_cnt);
+                    int wret = wakeup_init(&app->wakeup, &app->audio_disp, on_wakeup_event, app);
+                    PLOG_I("WAKEUP", "后台补跑 wakeup_init 返回值=%d", wret);
+                    if (wret == 0)
+                    {
+                        app->wakeup_cooldown_done = 0;
+                        app->state_enter_time_ms = now_ms;
+                    }
                 }
             }
         }

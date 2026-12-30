@@ -260,8 +260,35 @@ static int parse_json_int(const char *json, const char *key, int *out)
     return -1;
 }
 
+static void consume_local_music_req(void)
+{
+    if (access("/tmp/local_music_req.txt", R_OK) != 0)
+        return;
+    char lpath[384] = {0};
+    int start_ms = 0;
+    FILE *lf = fopen("/tmp/local_music_req.txt", "r");
+    if (lf) {
+        if (fgets(lpath, sizeof(lpath), lf)) {
+            char *nl = strpbrk(lpath, "\r\n");
+            if (nl) *nl = '\0';
+        }
+        char lstart[32] = {0};
+        if (fgets(lstart, sizeof(lstart), lf)) start_ms = atoi(lstart);
+        fclose(lf);
+        unlink("/tmp/local_music_req.txt");
+    }
+    if (lpath[0]) {
+        extern int platform_music_play_local_from(const char *path, int start_ms);
+        platform_music_play_local_from(lpath, start_ms);
+    }
+}
+
 void api_server_check_commands(void)
 {
+    /* 优先直接消费原子写入的本地音频/萌宠音效请求：
+     * 即使同一时刻 /tmp/sair_cmd.json 被音量或息屏等配置命令覆盖，音效也绝不丢失 */
+    consume_local_music_req();
+
     if (access("/tmp/sair_diag_request", F_OK) == 0)
     {
         unlink("/tmp/sair_diag_request");
@@ -631,23 +658,7 @@ void api_server_check_commands(void)
     }
     else if (strcmp(cmd, "play_local") == 0)
     {
-        char lpath[384] = {0};
-        int start_ms = 0;
-        FILE *lf = fopen("/tmp/local_music_req.txt", "r");
-        if (lf) {
-            if (fgets(lpath, sizeof(lpath), lf)) {
-                char *nl = strpbrk(lpath, "\r\n");
-                if (nl) *nl = '\0';
-            }
-            char lstart[32] = {0};
-            if (fgets(lstart, sizeof(lstart), lf)) start_ms = atoi(lstart);
-            fclose(lf);
-            unlink("/tmp/local_music_req.txt");
-        }
-        if (lpath[0]) {
-            extern int platform_music_play_local_from(const char *path, int start_ms);
-            platform_music_play_local_from(lpath, start_ms);
-        }
+        consume_local_music_req();
     }
     else if (strcmp(cmd, "story_fetch") == 0)
     {

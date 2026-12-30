@@ -1049,36 +1049,44 @@ static void wakeup_audio_callback(const int16_t *data, int len, void *user_data)
  * @return 0=成功，-1=失败
  */
 /* 捕获 libsair_asr.so 在 asr_engine_init 期间输出到 stdout/stderr 的诊断日志，
- * 仅在初始化失败时写入 xiaozhi.log（成功时静默清理，避免刷屏） */
-static void *call_asr_init_with_diag(wakeup_module_t *mod, asr_config_t *cfg, const char *stage)
+ * 仅在单线程冷启动阶段启用 dup2，后台多线程补跑时传 capture_stdio=0 严防 stdio 竞态 */
+static void *call_asr_init_with_diag(wakeup_module_t *mod, asr_config_t *cfg,
+                                     const char *stage, int capture_stdio)
 {
     const char *cap_path = "/tmp/asr_init_diag.log";
-    int saved_out = dup(STDOUT_FILENO);
-    int saved_err = dup(STDERR_FILENO);
-    int cap_fd = open(cap_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
-    if (cap_fd >= 0)
+    int saved_out = -1;
+    int saved_err = -1;
+    int redirected = 0;
+    if (capture_stdio)
     {
-        fflush(stdout);
-        fflush(stderr);
-        dup2(cap_fd, STDOUT_FILENO);
-        dup2(cap_fd, STDERR_FILENO);
-        close(cap_fd);
+        saved_out = dup(STDOUT_FILENO);
+        saved_err = dup(STDERR_FILENO);
+        if (saved_out >= 0 && saved_err >= 0)
+        {
+            int cap_fd = open(cap_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+            if (cap_fd >= 0)
+            {
+                fflush(stdout);
+                fflush(stderr);
+                dup2(cap_fd, STDOUT_FILENO);
+                dup2(cap_fd, STDERR_FILENO);
+                close(cap_fd);
+                redirected = 1;
+            }
+        }
     }
 
     void *handle = mod->f_asr_init(cfg);
 
-    fflush(stdout);
-    fflush(stderr);
-    if (saved_out >= 0)
+    if (redirected)
     {
+        fflush(stdout);
+        fflush(stderr);
         dup2(saved_out, STDOUT_FILENO);
-        close(saved_out);
-    }
-    if (saved_err >= 0)
-    {
         dup2(saved_err, STDERR_FILENO);
-        close(saved_err);
     }
+    if (saved_out >= 0) close(saved_out);
+    if (saved_err >= 0) close(saved_err);
 
     if (!handle)
     {
@@ -1088,25 +1096,29 @@ static void *call_asr_init_with_diag(wakeup_module_t *mod, asr_config_t *cfg, co
         else
             PLOG_E("WAKEUP", "[%s] /tmp/saveprofile.txt 不存在 (errno=%d)", stage, errno);
 
-        FILE *cf = fopen(cap_path, "r");
-        if (cf)
+        if (redirected)
         {
-            char line[256];
-            int logged = 0;
-            while (fgets(line, sizeof(line), cf) && logged < 24)
+            FILE *cf = fopen(cap_path, "r");
+            if (cf)
             {
-                char *nl = strpbrk(line, "\r\n");
-                if (nl) *nl = '\0';
-                if (line[0] == '\0') continue;
-                PLOG_E("WAKEUP", "[%s] libsair_asr: %s", stage, line);
-                logged++;
+                char line[256];
+                int logged = 0;
+                while (fgets(line, sizeof(line), cf) && logged < 24)
+                {
+                    char *nl = strpbrk(line, "\r\n");
+                    if (nl) *nl = '\0';
+                    if (line[0] == '\0') continue;
+                    PLOG_E("WAKEUP", "[%s] libsair_asr: %s", stage, line);
+                    logged++;
+                }
+                if (logged == 0)
+                    PLOG_E("WAKEUP", "[%s] libsair_asr 无 stdout/stderr 输出", stage);
+                fclose(cf);
             }
-            if (logged == 0)
-                PLOG_E("WAKEUP", "[%s] libsair_asr 无 stdout/stderr 输出", stage);
-            fclose(cf);
         }
     }
-    unlink(cap_path);
+    if (redirected)
+        unlink(cap_path);
     return handle;
 }
 
@@ -1302,11 +1314,23 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
     strncpy(asr_cfg.dcheck_config, g_dcheck_config, sizeof(asr_cfg.dcheck_config) - 1);
     asr_cfg.malls_mode = g_malls_mode;
 
-    /* 优先恢复本机离线授权缓存，避免开机 Wi-Fi 未就绪时 libupg.so 报 wifi is not ok */
+    static int s_init_call_seq = 0;
+    int capture_stdio = (++s_init_call_seq == 1) ? 1 : 0;
+
+    /* 优先恢复本机离线授权缓存 */
     wakeup_restore_profile_cache();
 
     int used_stock_fallback = 0;
-    mod->asr_handle = call_asr_init_with_diag(mod, &asr_cfg, "首次");
+    mod->asr_handle = call_asr_init_with_diag(mod, &asr_cfg, "首次", capture_stdio);
+    if (!mod->asr_handle && access(WAKEUP_PROFILE_TMP, F_OK) == 0)
+    {
+        /* 若缓存恢复的 /tmp/saveprofile.txt 损坏或不匹配导致认证不过，
+         * 立即清除损坏缓存并让 libsair_asr.so 从 /dev/misc_info 重新签发（保留用户唤醒词） */
+        PLOG_W("WAKEUP", "首次初始化失败且存在旧 saveprofile, 清理缓存后从硬件重新签发重试...");
+        unlink(WAKEUP_PROFILE_TMP);
+        unlink(WAKEUP_PROFILE_CACHE);
+        mod->asr_handle = call_asr_init_with_diag(mod, &asr_cfg, "重签", capture_stdio);
+    }
     if (!mod->asr_handle)
     {
         PLOG_W("WAKEUP", "asr_engine_init 首次失败(main=[%s] thresh=[%s]), 自动回退原厂唤醒配置并重试...",
@@ -1341,7 +1365,7 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
         strncpy(asr_cfg.aec_res_path, g_aec_res_path, sizeof(asr_cfg.aec_res_path) - 1);
         strncpy(asr_cfg.uda_res_path, g_uda_res_path, sizeof(asr_cfg.uda_res_path) - 1);
         used_stock_fallback = 1;
-        mod->asr_handle = call_asr_init_with_diag(mod, &asr_cfg, "重试");
+        mod->asr_handle = call_asr_init_with_diag(mod, &asr_cfg, "重试", capture_stdio);
     }
     if (!mod->asr_handle)
     {

@@ -4132,6 +4132,11 @@ static int handle_ota_bundle(int client_fd, const char *query,
         }
     }
 
+    /* 重启前若内存已有有效离线唤醒授权 /tmp/saveprofile.txt，顺手持久化备份到 /var/upgrade/.saveprofile.cache */
+    if (access("/tmp/saveprofile.txt", R_OK) == 0 && access("/var/upgrade/.saveprofile.cache", R_OK) != 0) {
+        (void)ota_copy_atomic("/tmp/saveprofile.txt", "/var/upgrade/.saveprofile.cache", 0644);
+    }
+
     unlink(pkg_path);
     (void)system("rm -rf /mnt/udisk/.ota_stage/unpacked");
     int pfd = open(OTA_PENDING_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
