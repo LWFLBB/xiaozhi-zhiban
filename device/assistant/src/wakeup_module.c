@@ -1110,6 +1110,92 @@ static void *call_asr_init_with_diag(wakeup_module_t *mod, asr_config_t *cfg, co
     return handle;
 }
 
+#define WAKEUP_PROFILE_TMP   "/tmp/saveprofile.txt"
+#define WAKEUP_PROFILE_CACHE "/var/upgrade/.saveprofile.cache"
+
+/* 冷启动离线恢复本机思必驰授权缓存：
+ * libsair_asr.so 检测到 /tmp/saveprofile.txt 存在且可读写时，会跳过 libupg.so 的
+ * get_service_license()（该函数首行即检查 Wi-Fi，导致断网或 Wi-Fi 慢于 6 秒时失败）。 */
+static void wakeup_restore_profile_cache(void)
+{
+    if (access(WAKEUP_PROFILE_TMP, R_OK | W_OK) == 0)
+        return;
+    struct stat st;
+    if (stat(WAKEUP_PROFILE_CACHE, &st) != 0 || st.st_size < 32 || st.st_size > 4096)
+        return;
+    FILE *src = fopen(WAKEUP_PROFILE_CACHE, "rb");
+    if (!src)
+        return;
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf), src);
+    fclose(src);
+    if (n < 32)
+        return;
+    FILE *dst = fopen(WAKEUP_PROFILE_TMP, "wb");
+    if (!dst)
+        return;
+    size_t wn = fwrite(buf, 1, n, dst);
+    fclose(dst);
+    if (wn == n)
+    {
+        chmod(WAKEUP_PROFILE_TMP, 0666);
+        PLOG_I("WAKEUP", "已从本机持久化缓存恢复 %s (%zu B)", WAKEUP_PROFILE_TMP, n);
+    }
+    else
+    {
+        unlink(WAKEUP_PROFILE_TMP);
+    }
+}
+
+/* 唤醒引擎成功初始化后，将本机 /tmp/saveprofile.txt 持久化备份到 /var/upgrade/.saveprofile.cache */
+static void wakeup_save_profile_cache(void)
+{
+    struct stat st;
+    if (stat(WAKEUP_PROFILE_TMP, &st) != 0 || st.st_size < 32 || st.st_size > 4096)
+        return;
+    FILE *src = fopen(WAKEUP_PROFILE_TMP, "rb");
+    if (!src)
+        return;
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf), src);
+    fclose(src);
+    if (n < 32)
+        return;
+
+    /* 内容未变则跳过写入，减少闪存擦写 */
+    struct stat cst;
+    if (stat(WAKEUP_PROFILE_CACHE, &cst) == 0 && (size_t)cst.st_size == n)
+    {
+        FILE *oldf = fopen(WAKEUP_PROFILE_CACHE, "rb");
+        if (oldf)
+        {
+            char oldbuf[4096];
+            size_t on = fread(oldbuf, 1, sizeof(oldbuf), oldf);
+            fclose(oldf);
+            if (on == n && memcmp(buf, oldbuf, n) == 0)
+                return;
+        }
+    }
+
+    char tmp_cache[128];
+    snprintf(tmp_cache, sizeof(tmp_cache), "%s.tmp", WAKEUP_PROFILE_CACHE);
+    FILE *dst = fopen(tmp_cache, "wb");
+    if (!dst)
+        return;
+    size_t wn = fwrite(buf, 1, n, dst);
+    fflush(dst);
+    fsync(fileno(dst));
+    fclose(dst);
+    if (wn == n && rename(tmp_cache, WAKEUP_PROFILE_CACHE) == 0)
+    {
+        PLOG_I("WAKEUP", "已持久化备份本机离线唤醒授权到 %s (%zu B)", WAKEUP_PROFILE_CACHE, n);
+    }
+    else
+    {
+        unlink(tmp_cache);
+    }
+}
+
 int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
                 void (*on_wakeup)(int wakeup_type, void *user_data),
                 void *user_data)
@@ -1216,6 +1302,9 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
     strncpy(asr_cfg.dcheck_config, g_dcheck_config, sizeof(asr_cfg.dcheck_config) - 1);
     asr_cfg.malls_mode = g_malls_mode;
 
+    /* 优先恢复本机离线授权缓存，避免开机 Wi-Fi 未就绪时 libupg.so 报 wifi is not ok */
+    wakeup_restore_profile_cache();
+
     int used_stock_fallback = 0;
     mod->asr_handle = call_asr_init_with_diag(mod, &asr_cfg, "首次");
     if (!mod->asr_handle)
@@ -1261,6 +1350,8 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
         mod->asr_lib = NULL;
         return -1;
     }
+
+    wakeup_save_profile_cache();
     if (used_stock_fallback)
     {
         /* 回退原厂词后必须移除失效的 wake_word.conf：否则每次开机都会重复读取同一份

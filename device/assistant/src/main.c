@@ -3802,6 +3802,32 @@ int main(int argc, char *argv[])
             do_hot_update(app);
         }
 
+        /* 联网后自动补跑 wakeup_init:
+         * 原厂 libupg.so 的 _get_service_license() 首行即检查 Wi-Fi 状态，
+         * 若首次开机 6 秒内 Wi-Fi 尚未拿到 IP 且本机暂无 .saveprofile.cache，
+         * 开机首次 wakeup_init 会失败。一旦后续 Wi-Fi 连上，立即自动重试唤醒初始化！ */
+        if (!app->wakeup.initialized)
+        {
+            static uint64_t s_last_wakeup_retry_ms = 0;
+            static int s_wakeup_retry_cnt = 0;
+            uint64_t now_ms = get_time_ms();
+            if (s_wakeup_retry_cnt < 5 &&
+                (s_last_wakeup_retry_ms == 0 || now_ms - s_last_wakeup_retry_ms >= 3000) &&
+                check_network())
+            {
+                s_last_wakeup_retry_ms = now_ms;
+                s_wakeup_retry_cnt++;
+                PLOG_I("WAKEUP", "检测到 Wi-Fi 已联网，自动补跑 wakeup_init (第 %d/5 次)...", s_wakeup_retry_cnt);
+                int wret = wakeup_init(&app->wakeup, &app->audio_disp, on_wakeup_event, app);
+                PLOG_I("WAKEUP", "联网后补跑 wakeup_init 返回值=%d", wret);
+                if (wret == 0)
+                {
+                    app->wakeup_cooldown_done = 0;
+                    app->state_enter_time_ms = now_ms;
+                }
+            }
+        }
+
         /* Idle 或 Activating（离线/待配网/待绑定）状态下均启动离线唤醒词检测（延迟1.5秒冷却） */
         {
             xiaozhi_state_t cur_state = state_machine_get_state(&app->sm);

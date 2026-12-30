@@ -4124,6 +4124,14 @@ static int handle_ota_bundle(int client_fd, const char *query,
         applied++;
     }
 
+    /* 若升级包含萌宠/游戏音效资源包 games_sfx.tar.gz，一并解压到 /mnt/udisk/games_sfx/ */
+    if (access("/mnt/udisk/.ota_stage/unpacked/games_sfx.tar.gz", R_OK) == 0) {
+        if (system("mkdir -p /mnt/udisk/games_sfx && tar -xzf /mnt/udisk/.ota_stage/unpacked/games_sfx.tar.gz -C /mnt/udisk/games_sfx 2>/dev/null") == 0) {
+            lpos += snprintf(list + lpos, sizeof(list) - (size_t)lpos, "%s\"games_sfx\"",
+                             applied ? "," : "");
+        }
+    }
+
     unlink(pkg_path);
     (void)system("rm -rf /mnt/udisk/.ota_stage/unpacked");
     int pfd = open(OTA_PENDING_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
