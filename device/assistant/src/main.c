@@ -3896,6 +3896,9 @@ int main(int argc, char *argv[])
     g_running = 0;
     PLOG_I("MAIN", "事件循环已退出");
 
+    /* 退出前立即中止电台重连线程，防止后台电台阻塞退出或变成无主播放 */
+    platform_radio_stop();
+
     /* 等待消息接收线程结束 */
     app->msg_thread_running = 0;
     {
