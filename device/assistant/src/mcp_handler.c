@@ -809,6 +809,103 @@ static int exec_tool(mcp_handler_t *mcp, const char *name, const char *args_json
         return 0;
     }
 
+    /* 番茄钟 / 倒计时 / 正计时双向语音联动 (/tmp/timer_cmd.json & /tmp/timer_state.json) */
+    if (strcmp(name, "self.timer.control") == 0)
+    {
+        char action[24] = {0};
+        char mode[24] = {0};
+        char label[48] = {0};
+        find_string(args_json, args_len, "action", action, sizeof(action));
+        find_string(args_json, args_len, "mode", mode, sizeof(mode));
+        find_string(args_json, args_len, "label", label, sizeof(label));
+        int minutes = find_int(args_json, args_len, "minutes", -1);
+        int seconds = find_int(args_json, args_len, "seconds", -1);
+        if (!action[0]) snprintf(action, sizeof(action), "status");
+        for (char *p = label; *p; p++)
+            if (*p == '"' || *p == '\\' || *p == '\r' || *p == '\n') *p = ' ';
+
+        if (strcmp(action, "status") == 0)
+        {
+            FILE *sf = fopen("/tmp/timer_state.json", "r");
+            if (!sf)
+            {
+                snprintf(result, result_size, "当前没有运行中的番茄钟或计时器");
+                return 0;
+            }
+            char sbuf[512] = {0};
+            size_t sn = fread(sbuf, 1, sizeof(sbuf) - 1, sf);
+            fclose(sf);
+            char sm[24] = {0}, ss[24] = {0}, sl[48] = {0};
+            find_string(sbuf, sn, "mode", sm, sizeof(sm));
+            find_string(sbuf, sn, "state", ss, sizeof(ss));
+            find_string(sbuf, sn, "label", sl, sizeof(sl));
+            int rem = find_int(sbuf, sn, "remaining_sec", 0);
+            int ela = find_int(sbuf, sn, "elapsed_sec", 0);
+            int brk = find_int(sbuf, sn, "is_break", 0);
+            int pomos = find_int(sbuf, sn, "today_pomos", 0);
+            const char *mname = (strcmp(sm, "pomodoro") == 0) ? (brk ? "护眼休息" : "番茄专注") :
+                                (strcmp(sm, "countdown") == 0) ? "倒计时" : "正计时";
+            if (strcmp(ss, "idle") == 0)
+            {
+                snprintf(result, result_size, "当前没有运行中的计时器，今日已完成 %d 个番茄专注", pomos);
+            }
+            else if (strcmp(sm, "stopwatch") == 0)
+            {
+                snprintf(result, result_size, "%s(%s)：已计时 %d 分 %d 秒",
+                         mname, strcmp(ss, "paused") == 0 ? "已暂停" : "进行中", ela / 60, ela % 60);
+            }
+            else
+            {
+                snprintf(result, result_size, "%s%s%s(%s)：剩余 %d 分 %d 秒，今日已完成 %d 个番茄",
+                         mname, sl[0] ? "·" : "", sl,
+                         strcmp(ss, "paused") == 0 ? "已暂停" : (strcmp(ss, "finished") == 0 ? "已完成" : "进行中"),
+                         rem / 60, rem % 60, pomos);
+            }
+            return 0;
+        }
+
+        if (strcmp(action, "start") == 0 && !mode[0])
+        {
+            snprintf(mode, sizeof(mode), (minutes > 0 || seconds > 0) ? "countdown" : "pomodoro");
+        }
+        FILE *cf = fopen("/tmp/timer_cmd.json.tmp", "w");
+        if (!cf)
+        {
+            snprintf(result, result_size, "failed to write timer command");
+            return 0;
+        }
+        fprintf(cf, "{\"action\":\"%s\",\"mode\":\"%s\",\"minutes\":%d,\"seconds\":%d,\"label\":\"%s\"}\n",
+                action, mode, minutes, seconds, label);
+        fflush(cf);
+        fclose(cf);
+        rename("/tmp/timer_cmd.json.tmp", "/tmp/timer_cmd.json");
+
+        if (strcmp(action, "start") == 0)
+        {
+            if (strcmp(mode, "pomodoro") == 0)
+                snprintf(result, result_size, "已在屏幕上开启 %d 分钟番茄专注，结束后会自动提醒并奖励金星",
+                         (minutes >= 1 && minutes <= 90) ? minutes : 25);
+            else if (strcmp(mode, "stopwatch") == 0)
+                snprintf(result, result_size, "已在屏幕上开始正计时");
+            else
+            {
+                int tot = (minutes > 0 ? minutes * 60 : 0) + (seconds > 0 ? seconds : 0);
+                if (tot < 10) tot = 300;
+                snprintf(result, result_size, "已在屏幕上开启 %d 分 %d 秒倒计时%s%s，到点会自动语音提醒",
+                         tot / 60, tot % 60, label[0] ? "：" : "", label);
+            }
+        }
+        else if (strcmp(action, "pause") == 0)
+            snprintf(result, result_size, "已暂停当前计时器");
+        else if (strcmp(action, "resume") == 0)
+            snprintf(result, result_size, "已继续当前计时器");
+        else if (strcmp(action, "break") == 0)
+            snprintf(result, result_size, "已开启 %d 分钟护眼休息倒计时", (minutes >= 1 && minutes <= 30) ? minutes : 5);
+        else
+            snprintf(result, result_size, "已停止并重置计时器");
+        return 0;
+    }
+
     /* 设备端本地闹钟 (/var/upgrade/alarms.conf: HH:MM|repeat|label) */
     if (strcmp(name, "self.alarm.set") == 0)
     {
@@ -1127,7 +1224,7 @@ void mcp_handler_process_message(mcp_handler_t *mcp, const char *json, size_t le
                 /* 11 个工具的长描述实测逼近 5K(2026-08-30 事故: 5120 截断
                  * 产生非法 JSON, 云端解析失败即断连 → "唤醒后秒退"),
                  * 扩到 8192 并加截断熔断日志 */
-                char json[8192];
+                char json[10240];
                 int n = snprintf(json, sizeof(json),
                                  "{\"type\":\"mcp\",\"payload\":{\"jsonrpc\":\"2.0\",\"id\":%lld,"
                                  "\"result\":{\"tools\":["
@@ -1137,7 +1234,8 @@ void mcp_handler_process_message(mcp_handler_t *mcp, const char *json, size_t le
                                  "{\"name\":\"self.study.math\",\"description\":\"Arithmetic (+, -, *, /) learning card respecting parent-configured number range. ALWAYS use action=next for a new problem or when user says 继续! 玩数学游戏/出数学题/加减乘除/凑十法/下一题/答对了/继续学\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"next (pick fresh problem in parent range, RECOMMENDED; MUST call when user says 继续/要继续), show (specific numbers), hint (show visual hint), correct (celebrate +1 star and ask for next), close (return to clock)\"},\"a\":{\"type\":\"integer\",\"description\":\"Optional first number 0-999\"},\"b\":{\"type\":\"integer\",\"description\":\"Optional second number 0-999\"},\"op\":{\"type\":\"string\",\"description\":\"Optional +, -, *, /\"},\"hint\":{\"type\":\"integer\",\"description\":\"1=show hint, 0=normal\"}},\"required\":[\"action\"]}},"
                                  "{\"name\":\"self.study.poem\",\"description\":\"Visual classical Chinese poem card for kids to read along or play fill-in-the-blank recitation (背古诗/学古诗/古诗接龙/下一首诗/背会了/继续学).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"next (pick next poem; MUST call when user says 继续/要继续), show (display poem with line highlight), quiz (hide upcoming lines for recitation), master (celebrate +1 star), close (return to clock)\"},\"title\":{\"type\":\"string\",\"description\":\"Poem title e.g. 静夜思, 咏鹅, 春晓\"},\"author\":{\"type\":\"string\",\"description\":\"Optional author\"},\"lines\":{\"type\":\"string\",\"description\":\"Optional 4 lines separated by |\"},\"highlight\":{\"type\":\"integer\",\"description\":\"Line 1-4 to highlight\"},\"reveal\":{\"type\":\"integer\",\"description\":\"In quiz mode, how many lines 0-4 are revealed\"}},\"required\":[\"action\"]}},"
                                  "{\"name\":\"self.study.english\",\"description\":\"Graded primary school English word card with phonics split, IPA and example sentence (学英语/背单词/英语单词/考英语/下一个单词/记住了/继续学/切换英语级别).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"next (next word in active level; MUST call when user says 继续/要继续), show (specific word), quiz (hide Chinese & blank word), master (celebrate +1 star), level (set active level all/L1/L2/L3/custom), status (word bank count), close (return to clock)\"},\"word\":{\"type\":\"string\",\"description\":\"Optional English word e.g. apple\"},\"level\":{\"type\":\"string\",\"description\":\"Optional level all, L1 (grade 1-2), L2 (grade 3-4), L3 (grade 5-6), custom\"},\"quiz\":{\"type\":\"integer\",\"description\":\"1=quiz mode, 0=study mode\"}},\"required\":[\"action\"]}},"
-                                 "{\"name\":\"self.alarm.set\",\"description\":\"Set a local alarm or countdown timer on device. 定闹钟/设闹钟/几分钟后提醒\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hour\":{\"type\":\"integer\",\"description\":\"Hour 0-23\"},\"minute\":{\"type\":\"integer\",\"description\":\"Minute 0-59\"},\"delay_minutes\":{\"type\":\"integer\",\"description\":\"Optional countdown minutes from now\"},\"repeat\":{\"type\":\"string\",\"description\":\"once, daily, or workday\"},\"label\":{\"type\":\"string\",\"description\":\"Short label, e.g. 起床, 刷牙\"}}}},"
+                                 "{\"name\":\"self.timer.control\",\"description\":\"Control on-screen Pomodoro focus clock, countdown timer, and stopwatch. 开番茄钟/专注学习/倒计时几分钟/开始计时/秒表/暂停计时/停止倒计时/还剩多久/休息5分钟\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"start, pause, resume, stop, break (eye-rest break), or status (check remaining time)\"},\"mode\":{\"type\":\"string\",\"description\":\"pomodoro, countdown, or stopwatch\"},\"minutes\":{\"type\":\"integer\",\"description\":\"Duration in minutes (e.g. 25 for pomodoro, 5 for countdown)\"},\"seconds\":{\"type\":\"integer\",\"description\":\"Optional extra seconds for countdown\"},\"label\":{\"type\":\"string\",\"description\":\"Optional short label, e.g. 写作业, 泡面, 练字\"}},\"required\":[\"action\"]}},"
+                                 "{\"name\":\"self.alarm.set\",\"description\":\"Set a clock alarm at a specific time (HH:MM). 定闹钟/设闹钟/明天早上7点叫我 (for Pomodoro/countdown/stopwatch use self.timer.control)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hour\":{\"type\":\"integer\",\"description\":\"Hour 0-23\"},\"minute\":{\"type\":\"integer\",\"description\":\"Minute 0-59\"},\"delay_minutes\":{\"type\":\"integer\",\"description\":\"Optional minutes from now\"},\"repeat\":{\"type\":\"string\",\"description\":\"once, daily, or workday\"},\"label\":{\"type\":\"string\",\"description\":\"Short label, e.g. 起床, 刷牙\"}}}},"
                                  "{\"name\":\"self.alarm.manage\",\"description\":\"List, cancel, or clear local alarms. 查闹钟/取消闹钟/删除所有闹钟\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"list, cancel, or clear\"},\"hour\":{\"type\":\"integer\"},\"minute\":{\"type\":\"integer\"}},\"required\":[\"action\"]}},"
                                  "{\"name\":\"self.audio_speaker.volume_up\",\"description\":\"Increase volume. 大点声/调大音量\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
                                  "{\"name\":\"self.audio_speaker.volume_down\",\"description\":\"Decrease volume. 小点声/调小音量\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
