@@ -1072,11 +1072,16 @@ static void wakeup_audio_callback(const int16_t *data, int len, void *user_data)
  * @param user_data 回调用户数据
  * @return 0=成功，-1=失败
  */
+/* 记录最近一次 call_asr_init_with_diag 捕获到的诊断是否命中授权/profile 错误：
+ * -1=未捕获(未知), 0=已捕获但非授权错误(例如唤醒词/资源异常), 1=明确命中授权/profile 错误 */
+static int g_asr_last_auth_fail = -1;
+
 /* 捕获 libsair_asr.so 在 asr_engine_init 期间输出到 stdout/stderr 的诊断日志，
  * 仅在单线程冷启动阶段启用 dup2，后台多线程补跑时传 capture_stdio=0 严防 stdio 竞态 */
 static void *call_asr_init_with_diag(wakeup_module_t *mod, asr_config_t *cfg,
                                      const char *stage, int capture_stdio)
 {
+    g_asr_last_auth_fail = -1;
     const char *cap_path = "/tmp/asr_init_diag.log";
     int saved_out = -1;
     int saved_err = -1;
@@ -1127,15 +1132,22 @@ static void *call_asr_init_with_diag(wakeup_module_t *mod, asr_config_t *cfg,
             {
                 char line[256];
                 int logged = 0;
-                while (fgets(line, sizeof(line), cf) && logged < 24)
+                int saw_auth_err = 0;
+                while (fgets(line, sizeof(line), cf))
                 {
                     char *nl = strpbrk(line, "\r\n");
                     if (nl) *nl = '\0';
                     if (line[0] == '\0') continue;
-                    PLOG_E("WAKEUP", "[%s] libsair_asr: %s", stage, line);
+                    if (strstr(line, "device profile") || strstr(line, "deviceProfile") ||
+                        strstr(line, "check auth error") || strstr(line, "saveprofile"))
+                        saw_auth_err = 1;
+                    if (logged < 24)
+                        PLOG_E("WAKEUP", "[%s] libsair_asr: %s", stage, line);
                     logged++;
                 }
-                if (logged == 0)
+                if (logged > 0)
+                    g_asr_last_auth_fail = saw_auth_err;
+                else
                     PLOG_E("WAKEUP", "[%s] libsair_asr 无 stdout/stderr 输出", stage);
                 fclose(cf);
             }
@@ -1429,7 +1441,8 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
 
     int used_stock_fallback = 0;
     mod->asr_handle = call_asr_init_with_diag(mod, &asr_cfg, "首次", capture_stdio);
-    if (!mod->asr_handle && had_preexisting_profile && access(WAKEUP_PROFILE_TMP, F_OK) == 0)
+    if (!mod->asr_handle && had_preexisting_profile && access(WAKEUP_PROFILE_TMP, F_OK) == 0 &&
+        g_asr_last_auth_fail != 0)
     {
         /* 若缓存恢复的 /tmp/saveprofile.txt 损坏或跨机不匹配导致 dds 认证不过，
          * 立即清除旧缓存并让 libsair_asr.so 从 /dev/misc_info 重新签发（保留用户唤醒词） */
@@ -1466,10 +1479,10 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
         dlclose(mod->asr_lib);
         mod->asr_lib = NULL;
 
-        /* 严格防误降级保护：仅当开机 3 秒后的后台补跑(s_init_call_seq >= 2)仍确认
-         * /dev/misc_info 缺失 sbcAI(rf_ret < 0) 且本机从未有过有效 .saveprofile.cache 时，
-         * 才判定为未激活主板并切换内置纯C开源唤醒引擎，彻底杜绝正常已激活老机器因冷启动瞬时忙被误降级。 */
-        if (rf_ret < 0 && s_init_call_seq >= 2 && access(WAKEUP_PROFILE_CACHE, F_OK) != 0)
+        /* 严格防误降级保护：仅当开机 3 秒后的后台补跑(s_init_call_seq >= 2)且成功调用 read_flag 确认
+         * /dev/misc_info 缺失 sbcAI(fn_rf && rf_ret < 0) 且本机从未有过有效 .saveprofile.cache 时，
+         * 才判定为未激活主板并切换内置纯C开源唤醒引擎，彻底杜绝正常已激活老机器因冷启动瞬时忙或符号缺失被误降级。 */
+        if (fn_rf && rf_ret < 0 && s_init_call_seq >= 2 && access(WAKEUP_PROFILE_CACHE, F_OK) != 0)
         {
             kws_engine_t *kws = kws_engine_create("/mnt/udisk/kws_nihaoxiaozhi.bin");
             if (!kws)
