@@ -89,8 +89,8 @@ static float kws_expf(float x)
 #define KWS_HOP_LEN      160
 #define KWS_N_MELS       32
 #define KWS_WIN_FRAMES   128
-#define KWS_INFER_STRIDE 16   /* 160 ms per inference */
-#define KWS_COOLDOWN_INF 12   /* 12 * 160ms = 1.92 s refractory cooldown */
+#define KWS_INFER_STRIDE 8    /* 80 ms per inference (2x lower latency) */
+#define KWS_COOLDOWN_INF 24   /* 24 * 80ms = 1.92 s refractory cooldown */
 
 #define KWS_MAGIC        0x53574B5Au /* "ZKWS" little-endian */
 #define KWS_EXPECT_FLOATS 24914u
@@ -119,6 +119,7 @@ struct kws_engine {
     float pcm_buf[KWS_WIN_LEN];
     int pcm_fill;
     float prev_sample;
+    int32_t win_peak_abs; /* Peak int16 amplitude in recent stride for dead-silence gating */
 
     float mel_ring[KWS_WIN_FRAMES][KWS_N_MELS];
     int ring_pos;
@@ -224,7 +225,7 @@ static void compute_frame_log_mel(const kws_engine_t *eng, const float *frame400
         for (int k = 0; k < KWS_N_BINS; k++) {
             if (fb[k] > 0.0f) sum += power[k] * fb[k];
         }
-        if (sum < 1e-6f) sum = 1e-6f;
+        if (sum < 1e-10f) sum = 1e-10f;
         out_mel[m] = kws_logf(sum);
     }
 }
@@ -482,6 +483,7 @@ void kws_engine_reset(kws_engine_t *eng)
     memset(eng->mel_ring, 0, sizeof(eng->mel_ring));
     eng->pcm_fill = 0;
     eng->prev_sample = 0.0f;
+    eng->win_peak_abs = 0;
     eng->ring_pos = 0;
     eng->frames_seen = 0;
     eng->hop_accum = 0;
@@ -505,6 +507,9 @@ int kws_engine_feed_mono(kws_engine_t *eng, const int16_t *pcm, int n_samples, f
     float max_p = 0.0f;
 
     for (int i = 0; i < n_samples; i++) {
+        int32_t a = (pcm[i] < 0) ? -(int32_t)pcm[i] : (int32_t)pcm[i];
+        if (a > eng->win_peak_abs) eng->win_peak_abs = a;
+
         float x = (float)pcm[i] * (1.0f / 32768.0f);
         float emph = x - 0.97f * eng->prev_sample;
         eng->prev_sample = x;
@@ -523,16 +528,23 @@ int kws_engine_feed_mono(kws_engine_t *eng, const int16_t *pcm, int n_samples, f
 
             if (eng->frames_seen >= KWS_WIN_FRAMES && eng->hop_accum >= KWS_INFER_STRIDE) {
                 eng->hop_accum = 0;
+                int32_t stride_peak = eng->win_peak_abs;
+                eng->win_peak_abs = 0;
+
                 if (eng->cooldown_steps > 0) {
                     eng->cooldown_steps--;
                     eng->consec_hits = 0;
                     continue;
                 }
+                /* Dead-silence gate (< -57 dBFS): saves CPU & prevents electrical floor noise triggers */
+                if (stride_peak < 48 && eng->consec_hits == 0) {
+                    continue;
+                }
                 float prob = run_ring_inference(eng);
                 if (prob > max_p) max_p = prob;
 
-                float hi_thr = eng->threshold + 0.08f;
-                if (hi_thr > 0.96f) hi_thr = 0.96f;
+                float hi_thr = eng->threshold + 0.10f;
+                if (hi_thr > 0.92f) hi_thr = 0.92f;
 
                 if (prob >= eng->threshold) {
                     eng->consec_hits++;
@@ -567,7 +579,10 @@ int kws_engine_feed_3ch(kws_engine_t *eng, const int16_t *pcm_3ch, int n_frames,
         int chunk = n_frames - offset;
         if (chunk > 512) chunk = 512;
         for (int i = 0; i < chunk; i++) {
-            mono[i] = pcm_3ch[(offset + i) * 3]; /* channel 0 = primary mic */
+            /* Dual-mic coherent average (ch0 + ch1) for +3 dB far-field SNR */
+            int32_t s = ((int32_t)pcm_3ch[(offset + i) * 3] +
+                         (int32_t)pcm_3ch[(offset + i) * 3 + 1]) >> 1;
+            mono[i] = (int16_t)s;
         }
         float p = 0.0f;
         if (kws_engine_feed_mono(eng, mono, chunk, &p))
