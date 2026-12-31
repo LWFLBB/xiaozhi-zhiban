@@ -131,6 +131,9 @@ if [ "${ASR_AUTH_HOOK:-0}" = "1" ]; then
     echo "[19f] Compiling asr_auth_hook.o (ASR AUTH HOOK ENABLED - TEST BUILD ONLY)"
     $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/asr_auth_hook.c" -o "$BUILD_DIR/asr_auth_hook.o"
     AUTH_HOOK_OBJ="$BUILD_DIR/asr_auth_hook.o"
+    # 重编译依赖该宏的源文件(wakeup_module.c 在此开关下写入占位 profile)
+    COMMON_CFLAGS="$COMMON_CFLAGS -DASR_AUTH_HOOK"
+    $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/wakeup_module.c" -o "$BUILD_DIR/wakeup_module.o"
 else
     echo "[19f] ASR_AUTH_HOOK not set - auth hook disabled (default)"
 fi

@@ -31,106 +31,43 @@
 #include "plog.h"
 
 /* 供 strings / 日志识别当前二进制是否带钩子 */
-const char g_zb_asr_auth_hook_marker[] = "ZB_ASR_AUTH_HOOK_V3";
+const char g_zb_asr_auth_hook_marker[] = "ZB_ASR_AUTH_HOOK_V4";
 
-/* 钩子提供给唤醒引擎的授权信息。引擎从中取 productId / deviceid 等字段拼鉴权配置,
- * 鉴权本身已被下方 dds_* 钩子放行, 因此这里只需是结构合法的 JSON。 */
-static const char *hook_license_json(void)
+/* license hook: libsair_asr 在 /tmp/saveprofile.txt 不存在时调用 get_service_license("sbcAI")。
+ * 反汇编(asr_engine_init)确认: 引擎只检查返回值 0(成功), 随后从一块未传入的 512B 缓冲解析
+ * JSON, 取 "deviceid" 写入 /tmp/saveprofile.txt —— 该路径在本机固件上实际不可用(入参为空)。
+ * 因此钩子策略是: 让 wakeup_module 在引擎初始化前直接写好 /tmp/saveprofile.txt,
+ * 引擎检测到文件存在即跳过 license 分支, 直接走 duilite_library_load(由下方 dds_* 钩子放行)。
+ * 本函数只需安全返回 0, 不让引擎走到崩溃路径; 非 sbcAI 名称转发给 libupg_api 真实实现。 */
+int get_service_license(const char *name, char *buf, int len)
 {
-    static char s_json[512];
-    static int s_built = 0;
-    if (!s_built)
-    {
-        char product_id[32] = "278577032";
-        char dev_id[128] = "";
-        /* 与引擎读取 config.bin 的口径保持一致 */
-        {
-            typedef int (*get_cfg_fn)(const char *, char *, int);
-            get_cfg_fn get_config = (get_cfg_fn)dlsym(RTLD_DEFAULT, "get_config");
-            if (get_config)
-            {
-                char tmp[64] = {0};
-                if (get_config("DUI_AI_PRODUCT_ID", tmp, (int)sizeof(tmp)) > 0 && tmp[0])
-                    snprintf(product_id, sizeof(product_id), "%s", tmp);
-                memset(tmp, 0, sizeof(tmp));
-                if (get_config("DUI_AI_DEVICE_ID", tmp, (int)sizeof(tmp)) > 0 && tmp[0])
-                    snprintf(dev_id, sizeof(dev_id), "%s", tmp);
-            }
-        }
-        if (!dev_id[0])
-            snprintf(dev_id, sizeof(dev_id), "zb%08lx", (unsigned long)(uintptr_t)&s_json & 0xffffffffUL);
-        snprintf(s_json, sizeof(s_json),
-                 "{\"productId\":\"%s\",\"deviceid\":\"%s\",\"customerDeviceId\":\"%s\","
-                 "\"savedProfile\":\"zb\",\"loginTime\":0,\"devInfo\":\"\"}",
-                 product_id, dev_id, dev_id);
-        s_built = 1;
-    }
-    return s_json;
-}
-
-/* 仅打印 JSON 的键名(不打印值), 用于诊断 */
-static void log_json_keys(const char *tag, const char *json)
-{
-    char keys[256] = {0};
-    size_t out = 0;
-    const char *p = json;
-    while (p && *p && out + 4 < sizeof(keys))
-    {
-        const char *q = strchr(p, '"');
-        if (!q)
-            break;
-        const char *e = strchr(q + 1, '"');
-        if (!e)
-            break;
-        size_t n = (size_t)(e - q - 1);
-        const char *after = e + 1;
-        while (*after == ' ' || *after == '\t')
-            after++;
-        if (*after == ':' && n < 48)
-        {
-            if (out)
-                keys[out++] = ',';
-            memcpy(keys + out, q + 1, n);
-            out += n;
-        }
-        p = e + 1;
-    }
-    PLOG_W("ASRHOOK", "%s len=%d keys=[%s]", tag, json ? (int)strlen(json) : -1, keys);
-}
-
-/* license hook: 引擎在读取唤醒词前调用 get_service_license("sbcAI")。
- * 实测调用为 (name, NULL, 0), 返回字符串指针; 非 sbcAI 名称转发给 libupg_api 的真实实现。 */
-const char *get_service_license(const char *name, char *buf, int len)
-{
-    (void)buf;
-    (void)len;
     static int s_logged = 0;
     if (!s_logged)
     {
         s_logged = 1;
-        PLOG_W("ASRHOOK", "鉴权钩子已启用: get_service_license(%s, buf=%p, len=%d)",
+        PLOG_W("ASRHOOK", "鉴权钩子已启用: get_service_license(%s, buf=%p, len=%d) -> 0",
                name ? name : "", (void *)buf, len);
-        /* 诊断(一次性): 用真实签名调用原实现, 只打印键名核对结构 */
-        {
-            typedef const char *(*real_fn_t)(const char *);
-            real_fn_t real = (real_fn_t)dlsym(RTLD_NEXT, "get_service_license");
-            if (real)
-            {
-                const char *orig = real(name);
-                log_json_keys("真实 license 结构:", orig);
-            }
-        }
-        log_json_keys("钩子 license 结构:", hook_license_json());
     }
     if (name && strcmp(name, "sbcAI") == 0)
-        return hook_license_json();
+        return 0;
     {
-        typedef const char *(*real_fn_t)(const char *);
+        typedef int (*real_fn_t)(const char *, char *, int);
         real_fn_t real = (real_fn_t)dlsym(RTLD_NEXT, "get_service_license");
         if (real)
-            return real(name);
+            return real(name, buf, len);
     }
-    return NULL;
+    return -1;
+}
+
+/* 调用计数日志(前几次), 用于真机确认鉴权链路确实走到了钩子 */
+static void hook_trace(const char *fn)
+{
+    static int s_calls = 0;
+    if (s_calls < 8)
+    {
+        s_calls++;
+        PLOG_I("ASRHOOK", "%s 被调用(第 %d 次)", fn, s_calls);
+    }
 }
 
 /* dds_auth_do: 鉴权动作, 返回 0 表示成功 */
@@ -138,6 +75,7 @@ int dds_auth_do(const char *a, const char *b)
 {
     (void)a;
     (void)b;
+    hook_trace("dds_auth_do");
     return 0;
 }
 
@@ -146,21 +84,14 @@ int dds_auth_do(const char *a, const char *b)
  * 指针使用; 真机实测返回整数 1 时 asr_engine_init 在取到 license 后静默失败且不写
  * /tmp/saveprofile.txt。因此返回指向静态可打印串(256 字符, 与原厂 profile 等长)的指针,
  * ARM EABI 下指针与整数同为 r0 返回, 对按整数判真的调用方同样成立。 */
-char *dds_get_auth_result(void)
+int dds_get_auth_result(void)
 {
-    static char s_result[257];
-    static int s_built = 0;
-    if (!s_built)
-    {
-        for (int i = 0; i < 256; i++)
-            s_result[i] = (char)('A' + (i * 7) % 26);
-        s_result[256] = '\0';
-        s_built = 1;
-    }
-    return s_result;
+    hook_trace("dds_get_auth_result");
+    return 1;
 }
 
 /* dds_auth_release: 释放鉴权资源, 钩子下无资源可释放 */
 void dds_auth_release(void)
 {
+    hook_trace("dds_auth_release");
 }
