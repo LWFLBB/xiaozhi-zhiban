@@ -73,6 +73,9 @@ $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/plog.c" -o "$BUILD_DIR/plog.o"
 echo "[6/18] Compiling wakeup_module.o"
 $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/wakeup_module.c" -o "$BUILD_DIR/wakeup_module.o"
 
+echo "[6b/18] Compiling kws_engine.o (O2)"
+$CC $COMMON_CFLAGS -O2 -c "$PROJECT_DIR/src/kws_engine.c" -o "$BUILD_DIR/kws_engine.o"
+
 echo "[7/18] Compiling audio_dispatcher.o"
 $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/audio_dispatcher.c" -o "$BUILD_DIR/audio_dispatcher.o"
 
@@ -134,6 +137,7 @@ $CC --sysroot=$SYSROOT \
     $BUILD_DIR/config_manager.o \
     $BUILD_DIR/plog.o \
     $BUILD_DIR/wakeup_module.o \
+    $BUILD_DIR/kws_engine.o \
     $BUILD_DIR/audio_dispatcher.o \
     $BUILD_DIR/touch_key.o \
     $BUILD_DIR/tls_transport.o \

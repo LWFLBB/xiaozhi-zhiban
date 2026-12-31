@@ -8,6 +8,8 @@
 typedef struct {
     void* asr_lib;
     void* asr_handle;
+    void* open_kws;
+    int use_open_kws;
     int initialized;
     volatile int started;
     volatile int paused;
@@ -37,5 +39,6 @@ void wakeup_resume_feed(wakeup_module_t* mod);
 int wakeup_is_feed_active(wakeup_module_t* mod);
 void wakeup_destroy(wakeup_module_t* mod);
 int wakeup_reset_to_stock(void);
+int wakeup_run_kws_selftest(int n_wavs, char** wav_paths);
 
 #endif

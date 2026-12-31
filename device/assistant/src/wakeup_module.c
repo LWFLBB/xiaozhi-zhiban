@@ -11,6 +11,8 @@
  */
 
 #include "wakeup_module.h"
+#include "kws_engine.h"
+#include "kws_model_data.h"
 #include "xiaozhi_config.h"
 #include "reverse/sair_asr_api.h"
 #include "reverse/applib_api.h"
@@ -24,6 +26,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <pthread.h>
+#include <time.h>
 #include <sys/stat.h>
 
 /* 产品ID，用于DUI平台识别 */
@@ -1003,9 +1006,12 @@ static void asr_callback(int event_type, int result)
 static void wakeup_audio_callback(const int16_t *data, int len, void *user_data)
 {
     wakeup_module_t *mod = (wakeup_module_t *)user_data;
-    if (!mod || mod->paused || !mod->started || !mod->asr_handle)
+    if (!mod || mod->paused || !mod->started)
         return;
-    if (mod->f_asr_feed_data)
+    if (!mod->use_open_kws && (!mod->asr_handle || !mod->f_asr_feed_data))
+        return;
+    if (mod->use_open_kws && !mod->open_kws)
+        return;
     {
         /* 整帧对齐防护(X14 成果转化): fespl 按 wavChan(3)×2B=6B 切帧,
          * 非整帧尾字节使交织通道索引错位(0xC603C 崩溃同机理).
@@ -1027,8 +1033,23 @@ static void wakeup_audio_callback(const int16_t *data, int len, void *user_data)
 
         int frames = total / 3; /* 1 样本 = 3ch 交织 */
         if (frames > 0)
-            mod->f_asr_feed_data(mod->asr_handle, aligned,
-                                 frames * 3 * sizeof(int16_t)); /* 字节数(9fb80 反汇编定论: len 累加进写pos) */
+        {
+            if (mod->use_open_kws)
+            {
+                float prob = 0.0f;
+                if (kws_engine_feed_3ch((kws_engine_t *)mod->open_kws, aligned, frames, &prob))
+                {
+                    PLOG_I("WAKEUP", "开源KWS检测到唤醒[你好小智]! prob=%.3f", prob);
+                    if (mod->on_wakeup)
+                        mod->on_wakeup(0, mod->wakeup_user_data);
+                }
+            }
+            else
+            {
+                mod->f_asr_feed_data(mod->asr_handle, aligned,
+                                     frames * 3 * sizeof(int16_t)); /* 字节数(9fb80 反汇编定论: len 累加进写pos) */
+            }
+        }
 
         s_residual_n = total - frames * 3;
         if (s_residual_n > 0)
@@ -1275,6 +1296,26 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
     mod->on_wakeup = on_wakeup;
     mod->wakeup_user_data = user_data;
 
+    /* 调试/实测开关：若存在 /tmp/force_open_kws 则直接启用纯C开源唤醒引擎（不加载思必驰库） */
+    if (access("/tmp/force_open_kws", F_OK) == 0)
+    {
+        kws_engine_t *kws = kws_engine_create("/mnt/udisk/kws_nihaoxiaozhi.bin");
+        if (!kws)
+            kws = kws_engine_create_from_mem(g_kws_nihaoxiaozhi_bin, g_kws_nihaoxiaozhi_len);
+        if (kws)
+        {
+            mod->open_kws = kws;
+            mod->use_open_kws = 1;
+            mod->initialized = 1;
+            mod->asr_init_done = 1;
+            g_wakeup_mod = mod;
+            if (disp)
+                audio_dispatcher_register(disp, wakeup_audio_callback, mod);
+            PLOG_I("WAKEUP", "检测到 /tmp/force_open_kws, 已启动内置纯C开源唤醒引擎 [你好小智]");
+            return 0;
+        }
+    }
+
     /* 加载配置，资源缺失时仅警告不中断 */
     if (load_config() < 0)
     {
@@ -1422,6 +1463,29 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
             pthread_sigmask(SIG_SETMASK, &old_sigmask, NULL);
         dlclose(mod->asr_lib);
         mod->asr_lib = NULL;
+
+        /* 若确认本机 /dev/misc_info 缺失 sbcAI（未激活尾货主板），自动切换内置纯C开源唤醒引擎[你好小智] */
+        if (rf_ret < 0)
+        {
+            kws_engine_t *kws = kws_engine_create("/mnt/udisk/kws_nihaoxiaozhi.bin");
+            if (!kws)
+                kws = kws_engine_create_from_mem(g_kws_nihaoxiaozhi_bin, g_kws_nihaoxiaozhi_len);
+            if (kws)
+            {
+                mod->open_kws = kws;
+                mod->use_open_kws = 1;
+                mod->initialized = 1;
+                mod->asr_init_done = 1;
+                g_wakeup_mod = mod;
+                if (disp)
+                {
+                    audio_dispatcher_register(disp, wakeup_audio_callback, mod);
+                    PLOG_I("WAKEUP", "已注册音频分发器回调(开源KWS)");
+                }
+                PLOG_I("WAKEUP", "本机缺失 sbcAI 授权, 已自动切换内置纯C开源唤醒引擎 [你好小智]!");
+                return 0;
+            }
+        }
         return -1;
     }
 
@@ -1517,6 +1581,15 @@ int wakeup_start(wakeup_module_t *mod)
     if (mod->started)
         return 0;
 
+    if (mod->use_open_kws)
+    {
+        kws_engine_reset((kws_engine_t *)mod->open_kws);
+        mod->started = 1;
+        mod->paused = 0;
+        PLOG_I("WAKEUP", "唤醒检测已启动 (内置纯C开源KWS: 你好小智)");
+        return 0;
+    }
+
     if (!mod->asr_init_done)
     {
         PLOG_I("WAKEUP", "ASR未认证初始化完成, 直接启动 (DUI认证不影响唤醒词功能)");
@@ -1578,6 +1651,12 @@ void wakeup_close(wakeup_module_t *mod)
     {
         mod->f_asr_finalize(mod->asr_handle);
     }
+    if (mod->open_kws)
+    {
+        kws_engine_destroy((kws_engine_t *)mod->open_kws);
+        mod->open_kws = NULL;
+    }
+    mod->use_open_kws = 0;
     mod->asr_handle = NULL;
     mod->initialized = 0;
     PLOG_I("WAKEUP", "唤醒模块已关闭");
@@ -1612,6 +1691,8 @@ void wakeup_resume_feed(wakeup_module_t *mod)
         return;
     if (mod->paused)
     {
+        if (mod->use_open_kws && mod->open_kws)
+            kws_engine_reset((kws_engine_t *)mod->open_kws);
         mod->paused = 0;
         PLOG_I("WAKEUP", "音频输入已恢复");
     }
@@ -1713,4 +1794,88 @@ int wakeup_reset_to_stock(void)
     sync_config();
     PLOG_I("WAKEUP", "已将独立 config 分区唤醒配置全量恢复原厂 (rc=%d)", rc);
     return rc;
+}
+
+int wakeup_run_kws_selftest(int n_wavs, char **wav_paths)
+{
+    kws_engine_t *eng = kws_engine_create("/mnt/udisk/kws_nihaoxiaozhi.bin");
+    if (!eng)
+        eng = kws_engine_create_from_mem(g_kws_nihaoxiaozhi_bin, g_kws_nihaoxiaozhi_len);
+    if (!eng)
+    {
+        fprintf(stderr, "Failed to initialize built-in KWS engine\n");
+        return 1;
+    }
+
+    int hits = 0, total = 0;
+    double total_audio_ms = 0.0, total_cpu_ms = 0.0;
+    const int pad_n = 9600;
+    int16_t *zeros = (int16_t *)calloc((size_t)pad_n, sizeof(int16_t));
+
+    for (int i = 0; i < n_wavs; i++)
+    {
+        FILE *fp = fopen(wav_paths[i], "rb");
+        if (!fp) continue;
+        fseek(fp, 0, SEEK_END);
+        long fsz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        if (fsz <= 44) { fclose(fp); continue; }
+        uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
+        if (!buf) { fclose(fp); continue; }
+        if ((long)fread(buf, 1, (size_t)fsz, fp) != fsz) { free(buf); fclose(fp); continue; }
+        fclose(fp);
+
+        int16_t *pcm = NULL;
+        int n = 0;
+        long off = 12;
+        while (off + 8 <= fsz)
+        {
+            uint32_t csz = (uint32_t)buf[off + 4] | ((uint32_t)buf[off + 5] << 8) |
+                           ((uint32_t)buf[off + 6] << 16) | ((uint32_t)buf[off + 7] << 24);
+            if (memcmp(buf + off, "data", 4) == 0)
+            {
+                off += 8;
+                if ((long)csz > fsz - off) csz = (uint32_t)(fsz - off);
+                n = (int)(csz / 2);
+                pcm = (int16_t *)(buf + off);
+                break;
+            }
+            off += 8 + (long)csz;
+        }
+        if (!pcm || n <= 0) { free(buf); continue; }
+
+        kws_engine_reset(eng);
+        struct timespec ts0, ts1;
+        clock_gettime(CLOCK_MONOTONIC, &ts0);
+        float p_max = 0.0f, p = 0.0f;
+        int trig = 0;
+        if (zeros && kws_engine_feed_mono(eng, zeros, pad_n, &p)) trig = 1;
+        if (p > p_max) p_max = p;
+        for (int pos = 0; pos < n; pos += 512)
+        {
+            int chunk = (n - pos > 512) ? 512 : (n - pos);
+            if (kws_engine_feed_mono(eng, pcm + pos, chunk, &p)) trig = 1;
+            if (p > p_max) p_max = p;
+        }
+        if (zeros && kws_engine_feed_mono(eng, zeros, pad_n, &p)) trig = 1;
+        if (p > p_max) p_max = p;
+        clock_gettime(CLOCK_MONOTONIC, &ts1);
+
+        double dt = (double)(ts1.tv_sec - ts0.tv_sec) * 1000.0 + (double)(ts1.tv_nsec - ts0.tv_nsec) / 1e6;
+        total++;
+        if (trig) hits++;
+        total_audio_ms += (double)(n + 2 * pad_n) / 16.0;
+        total_cpu_ms += dt;
+        printf("%s | trig=%d | max_p=%.4f | %.1fms\n", wav_paths[i], trig, p_max, dt);
+        free(buf);
+    }
+
+    printf("SUMMARY: hits=%d/%d (%.1f%%) | audio=%.1fs | cpu=%.1fms | RTF=%.4f (%.2f%% of 1 core)\n",
+           hits, total, total ? (100.0 * hits / total) : 0.0,
+           total_audio_ms / 1000.0, total_cpu_ms,
+           total_audio_ms > 0 ? (total_cpu_ms / total_audio_ms) : 0.0,
+           total_audio_ms > 0 ? (100.0 * total_cpu_ms / total_audio_ms) : 0.0);
+    free(zeros);
+    kws_engine_destroy(eng);
+    return 0;
 }

@@ -1,0 +1,560 @@
+/**
+ * @file kws_engine.c
+ * @brief Ultra-lightweight pure-C99 streaming Keyword Spotting (KWS) engine
+ *        for "你好小智" (Ni Hao Xiao Zhi) on ARMv7 Cortex-A5 (56MB RAM).
+ *
+ * Zero external ML runtime dependencies:
+ * - Frontend: 16kHz mono -> pre-emphasis(0.97) -> 400-sample Hamming window (hop 160)
+ *             -> 512-pt Radix-2 FFT -> 32 HTK log-Mel bins (80..7600Hz) -> per-window CMVN
+ * - Network:  Conv1d(32->48,k5,s2) + 4x Depthwise-Separable Conv1d(->64) + Avg/MaxPool + Linear(128->2)
+ * - Memory:   ~240 KB total RAM (weights ~97 KB + activations ~32 KB + ring buffer ~16 KB)
+ */
+
+#include "kws_engine.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define KWS_SR           16000
+#define KWS_N_FFT        512
+#define KWS_N_BINS       (KWS_N_FFT / 2 + 1) /* 257 */
+#define KWS_WIN_LEN      400
+#define KWS_HOP_LEN      160
+#define KWS_N_MELS       32
+#define KWS_WIN_FRAMES   128
+#define KWS_INFER_STRIDE 16   /* 160 ms per inference */
+#define KWS_COOLDOWN_INF 12   /* 12 * 160ms = 1.92 s refractory cooldown */
+
+#define KWS_MAGIC        0x53574B5Au /* "ZKWS" little-endian */
+#define KWS_EXPECT_FLOATS 24914u
+
+struct kws_engine {
+    /* Model weights (all BN folded into conv w/b) */
+    float *weights;
+    float threshold;
+
+    /* Layer weight/bias pointers into weights[] */
+    const float *stem_w, *stem_b;
+    const float *b1_dw, *b1_db, *b1_pw, *b1_pb;
+    const float *b2_dw, *b2_db, *b2_pw, *b2_pb;
+    const float *b3_dw, *b3_db, *b3_pw, *b3_pb;
+    const float *b4_dw, *b4_db, *b4_pw, *b4_pb;
+    const float *fc_w, *fc_b;
+
+    /* Precomputed frontend tables */
+    float hamming[KWS_WIN_LEN];
+    float mel_fb[KWS_N_MELS][KWS_N_BINS];
+    float fft_cos[KWS_N_FFT / 2];
+    float fft_sin[KWS_N_FFT / 2];
+    uint16_t bitrev[KWS_N_FFT];
+
+    /* Streaming PCM & log-Mel ring buffer */
+    float pcm_buf[KWS_WIN_LEN];
+    int pcm_fill;
+    float prev_sample;
+
+    float mel_ring[KWS_WIN_FRAMES][KWS_N_MELS];
+    int ring_pos;
+    int frames_seen;
+    int hop_accum;
+
+    /* Trigger debounce & cooldown */
+    int consec_hits;
+    int cooldown_steps;
+
+    /* Scratch activation buffers (static inside struct -> zero malloc during audio callback) */
+    float feat_in[KWS_N_MELS * KWS_WIN_FRAMES]; /* [32, 128] */
+    float act_a[64 * 64];                        /* max [48, 64] or [64, 32] */
+    float act_b[64 * 64];
+};
+
+static float hz_to_mel(float f)
+{
+    return 2595.0f * log10f(1.0f + f / 700.0f);
+}
+
+static float mel_to_hz(float m)
+{
+    return 700.0f * (powf(10.0f, m / 2595.0f) - 1.0f);
+}
+
+static void init_frontend_tables(kws_engine_t *eng)
+{
+    for (int i = 0; i < KWS_WIN_LEN; i++) {
+        eng->hamming[i] = 0.54f - 0.46f * cosf((float)(2.0 * M_PI * i / (KWS_WIN_LEN - 1)));
+    }
+
+    /* Bit-reversal & twiddle factors for 512-pt radix-2 FFT */
+    for (int i = 0; i < KWS_N_FFT; i++) {
+        uint16_t x = (uint16_t)i, r = 0;
+        for (int b = 0; b < 9; b++) {
+            r = (uint16_t)((r << 1) | (x & 1u));
+            x >>= 1;
+        }
+        eng->bitrev[i] = r;
+    }
+    for (int i = 0; i < KWS_N_FFT / 2; i++) {
+        double ang = -2.0 * M_PI * (double)i / (double)KWS_N_FFT;
+        eng->fft_cos[i] = (float)cos(ang);
+        eng->fft_sin[i] = (float)sin(ang);
+    }
+
+    /* HTK Mel filterbank: 32 bins from 80Hz to 7600Hz */
+    memset(eng->mel_fb, 0, sizeof(eng->mel_fb));
+    float m_lo = hz_to_mel(80.0f);
+    float m_hi = hz_to_mel(7600.0f);
+    int bins[KWS_N_MELS + 2];
+    for (int i = 0; i < KWS_N_MELS + 2; i++) {
+        float m = m_lo + (m_hi - m_lo) * (float)i / (float)(KWS_N_MELS + 1);
+        bins[i] = (int)floorf((float)(KWS_N_FFT + 1) * mel_to_hz(m) / (float)KWS_SR);
+    }
+    for (int m = 0; m < KWS_N_MELS; m++) {
+        int b0 = bins[m], b1 = bins[m + 1], b2 = bins[m + 2];
+        if (b1 <= b0) b1 = b0 + 1;
+        if (b2 <= b1) b2 = b1 + 1;
+        for (int k = b0; k < b1 && k < KWS_N_BINS; k++) {
+            if (k >= 0) eng->mel_fb[m][k] = (float)(k - b0) / (float)(b1 - b0);
+        }
+        for (int k = b1; k < b2 && k < KWS_N_BINS; k++) {
+            if (k >= 0) eng->mel_fb[m][k] = (float)(b2 - k) / (float)(b2 - b1);
+        }
+    }
+}
+
+/* Compute 32 log-Mel features from one 400-sample pre-emphasized frame */
+static void compute_frame_log_mel(const kws_engine_t *eng, const float *frame400, float out_mel[KWS_N_MELS])
+{
+    float re[KWS_N_FFT];
+    float im[KWS_N_FFT];
+
+    for (int i = 0; i < KWS_WIN_LEN; i++) {
+        int r = eng->bitrev[i];
+        re[r] = frame400[i] * eng->hamming[i];
+        im[r] = 0.0f;
+    }
+    for (int i = KWS_WIN_LEN; i < KWS_N_FFT; i++) {
+        int r = eng->bitrev[i];
+        re[r] = 0.0f;
+        im[r] = 0.0f;
+    }
+
+    /* Iterative radix-2 Cooley-Tukey FFT */
+    for (int len = 2; len <= KWS_N_FFT; len <<= 1) {
+        int half = len >> 1;
+        int step = KWS_N_FFT / len;
+        for (int i = 0; i < KWS_N_FFT; i += len) {
+            for (int j = 0; j < half; j++) {
+                int tw = j * step;
+                float wr = eng->fft_cos[tw];
+                float wi = eng->fft_sin[tw];
+                int u = i + j;
+                int v = u + half;
+                float tr = wr * re[v] - wi * im[v];
+                float ti = wr * im[v] + wi * re[v];
+                re[v] = re[u] - tr;
+                im[v] = im[u] - ti;
+                re[u] += tr;
+                im[u] += ti;
+            }
+        }
+    }
+
+    float power[KWS_N_BINS];
+    for (int k = 0; k < KWS_N_BINS; k++) {
+        power[k] = re[k] * re[k] + im[k] * im[k];
+    }
+
+    for (int m = 0; m < KWS_N_MELS; m++) {
+        float sum = 0.0f;
+        const float *fb = eng->mel_fb[m];
+        for (int k = 0; k < KWS_N_BINS; k++) {
+            if (fb[k] > 0.0f) sum += power[k] * fb[k];
+        }
+        if (sum < 1e-6f) sum = 1e-6f;
+        out_mel[m] = logf(sum);
+    }
+}
+
+/* Standard Conv1d [Cin, Tin] -> [Cout, Tout], pad = k/2, with ReLU */
+static void conv1d_relu(const float *in, int cin, int tin,
+                        const float *w, const float *b,
+                        int cout, int k, int stride, float *out)
+{
+    int pad = k / 2;
+    int tout = (tin + 2 * pad - k) / stride + 1;
+    for (int oc = 0; oc < cout; oc++) {
+        const float *w_oc = w + oc * cin * k;
+        float bias = b[oc];
+        float *o_row = out + oc * tout;
+        for (int ot = 0; ot < tout; ot++) {
+            int t_base = ot * stride - pad;
+            float acc = bias;
+            for (int ic = 0; ic < cin; ic++) {
+                const float *in_row = in + ic * tin;
+                const float *w_ic = w_oc + ic * k;
+                for (int ki = 0; ki < k; ki++) {
+                    int ti = t_base + ki;
+                    if ((unsigned)ti < (unsigned)tin) {
+                        acc += in_row[ti] * w_ic[ki];
+                    }
+                }
+            }
+            o_row[ot] = (acc > 0.0f) ? acc : 0.0f;
+        }
+    }
+}
+
+/* Depthwise Conv1d [C, Tin] -> [C, Tout], pad = k/2, with ReLU */
+static void dwconv1d_relu(const float *in, int c, int tin,
+                          const float *w, const float *b,
+                          int k, int stride, float *out)
+{
+    int pad = k / 2;
+    int tout = (tin + 2 * pad - k) / stride + 1;
+    for (int ch = 0; ch < c; ch++) {
+        const float *in_row = in + ch * tin;
+        const float *w_ch = w + ch * k;
+        float bias = b[ch];
+        float *o_row = out + ch * tout;
+        for (int ot = 0; ot < tout; ot++) {
+            int t_base = ot * stride - pad;
+            float acc = bias;
+            for (int ki = 0; ki < k; ki++) {
+                int ti = t_base + ki;
+                if ((unsigned)ti < (unsigned)tin) {
+                    acc += in_row[ti] * w_ch[ki];
+                }
+            }
+            o_row[ot] = (acc > 0.0f) ? acc : 0.0f;
+        }
+    }
+}
+
+/* Pointwise Conv1d (k=1, stride=1) [Cin, T] -> [Cout, T], with ReLU */
+static void pwconv1d_relu(const float *in, int cin, int tlen,
+                          const float *w, const float *b,
+                          int cout, float *out)
+{
+    for (int oc = 0; oc < cout; oc++) {
+        const float *w_oc = w + oc * cin;
+        float bias = b[oc];
+        float *o_row = out + oc * tlen;
+        for (int t = 0; t < tlen; t++) {
+            o_row[t] = bias;
+        }
+        for (int ic = 0; ic < cin; ic++) {
+            float wt = w_oc[ic];
+            const float *in_row = in + ic * tlen;
+            for (int t = 0; t < tlen; t++) {
+                o_row[t] += in_row[t] * wt;
+            }
+        }
+        for (int t = 0; t < tlen; t++) {
+            if (o_row[t] < 0.0f) o_row[t] = 0.0f;
+        }
+    }
+}
+
+/* Run neural network on normalized eng->feat_in [32, 128] -> probability of class 1 ("你好小智") */
+static float run_network(kws_engine_t *eng)
+{
+    /* Stem: [32, 128] -> [48, 64] */
+    conv1d_relu(eng->feat_in, 32, 128, eng->stem_w, eng->stem_b, 48, 5, 2, eng->act_a);
+
+    /* Block 1: [48, 64] -> [48, 32] -> [64, 32] */
+    dwconv1d_relu(eng->act_a, 48, 64, eng->b1_dw, eng->b1_db, 5, 2, eng->act_b);
+    pwconv1d_relu(eng->act_b, 48, 32, eng->b1_pw, eng->b1_pb, 64, eng->act_a);
+
+    /* Block 2: [64, 32] -> [64, 16] -> [64, 16] */
+    dwconv1d_relu(eng->act_a, 64, 32, eng->b2_dw, eng->b2_db, 5, 2, eng->act_b);
+    pwconv1d_relu(eng->act_b, 64, 16, eng->b2_pw, eng->b2_pb, 64, eng->act_a);
+
+    /* Block 3: [64, 16] -> [64, 8] -> [64, 8] */
+    dwconv1d_relu(eng->act_a, 64, 16, eng->b3_dw, eng->b3_db, 5, 2, eng->act_b);
+    pwconv1d_relu(eng->act_b, 64, 8, eng->b3_pw, eng->b3_pb, 64, eng->act_a);
+
+    /* Block 4: [64, 8] -> [64, 8] -> [64, 8] */
+    dwconv1d_relu(eng->act_a, 64, 8, eng->b4_dw, eng->b4_db, 3, 1, eng->act_b);
+    pwconv1d_relu(eng->act_b, 64, 8, eng->b4_pw, eng->b4_pb, 64, eng->act_a);
+
+    /* Global AvgPool + MaxPool -> [128] */
+    float pooled[128];
+    for (int ch = 0; ch < 64; ch++) {
+        const float *row = eng->act_a + ch * 8;
+        float sum = row[0], mx = row[0];
+        for (int t = 1; t < 8; t++) {
+            sum += row[t];
+            if (row[t] > mx) mx = row[t];
+        }
+        pooled[ch] = sum * 0.125f;
+        pooled[64 + ch] = mx;
+    }
+
+    /* Linear(128 -> 2) + Softmax */
+    float l0 = eng->fc_b[0], l1 = eng->fc_b[1];
+    const float *w0 = eng->fc_w;
+    const float *w1 = eng->fc_w + 128;
+    for (int i = 0; i < 128; i++) {
+        l0 += pooled[i] * w0[i];
+        l1 += pooled[i] * w1[i];
+    }
+    float diff = l0 - l1;
+    if (diff > 40.0f) return 0.0f;
+    if (diff < -40.0f) return 1.0f;
+    return 1.0f / (1.0f + expf(diff));
+}
+
+static float run_ring_inference(kws_engine_t *eng)
+{
+    /* Linearize mel_ring [oldest..newest] into feat_in [32, 128] and apply per-window CMVN */
+    double sum = 0.0;
+    for (int t = 0; t < KWS_WIN_FRAMES; t++) {
+        int ridx = (eng->ring_pos + t) & (KWS_WIN_FRAMES - 1);
+        const float *src = eng->mel_ring[ridx];
+        for (int m = 0; m < KWS_N_MELS; m++) {
+            float v = src[m];
+            eng->feat_in[m * KWS_WIN_FRAMES + t] = v;
+            sum += (double)v;
+        }
+    }
+    const int total = KWS_N_MELS * KWS_WIN_FRAMES;
+    float mu = (float)(sum / (double)total);
+    double var_sum = 0.0;
+    for (int i = 0; i < total; i++) {
+        float d = eng->feat_in[i] - mu;
+        var_sum += (double)(d * d);
+    }
+    float inv_sd = 1.0f / sqrtf((float)(var_sum / (double)total) + 1e-5f);
+    for (int i = 0; i < total; i++) {
+        eng->feat_in[i] = (eng->feat_in[i] - mu) * inv_sd;
+    }
+    return run_network(eng);
+}
+
+static kws_engine_t *kws_engine_init_from_header_and_weights(const uint32_t hdr[6], float *weights)
+{
+    kws_engine_t *eng = (kws_engine_t *)calloc(1, sizeof(kws_engine_t));
+    if (!eng) {
+        free(weights);
+        return NULL;
+    }
+    eng->weights = weights;
+    eng->threshold = (hdr[5] >= 500u && hdr[5] <= 990u) ? ((float)hdr[5] / 1000.0f) : 0.85f;
+
+    /* Map layer pointers sequentially matching train_kws.py export order */
+    const float *p = eng->weights;
+    eng->stem_w = p; p += 48 * 32 * 5; eng->stem_b = p; p += 48;
+    eng->b1_dw  = p; p += 48 * 5;      eng->b1_db  = p; p += 48;
+    eng->b1_pw  = p; p += 64 * 48;     eng->b1_pb  = p; p += 64;
+    eng->b2_dw  = p; p += 64 * 5;      eng->b2_db  = p; p += 64;
+    eng->b2_pw  = p; p += 64 * 64;     eng->b2_pb  = p; p += 64;
+    eng->b3_dw  = p; p += 64 * 5;      eng->b3_db  = p; p += 64;
+    eng->b3_pw  = p; p += 64 * 64;     eng->b3_pb  = p; p += 64;
+    eng->b4_dw  = p; p += 64 * 3;      eng->b4_db  = p; p += 64;
+    eng->b4_pw  = p; p += 64 * 64;     eng->b4_pb  = p; p += 64;
+    eng->fc_w   = p; p += 2 * 128;     eng->fc_b   = p; p += 2;
+
+    init_frontend_tables(eng);
+    kws_engine_reset(eng);
+    return eng;
+}
+
+kws_engine_t *kws_engine_create_from_mem(const void *data, size_t len)
+{
+    size_t need = 6u * sizeof(uint32_t) + KWS_EXPECT_FLOATS * sizeof(float);
+    if (!data || len < need)
+        return NULL;
+
+    uint32_t hdr[6];
+    memcpy(hdr, data, sizeof(hdr));
+    if (hdr[0] != KWS_MAGIC || hdr[1] != 1u ||
+        hdr[2] != KWS_N_MELS || hdr[3] != KWS_WIN_FRAMES ||
+        hdr[4] != KWS_EXPECT_FLOATS) {
+        return NULL;
+    }
+
+    float *weights = (float *)malloc(KWS_EXPECT_FLOATS * sizeof(float));
+    if (!weights)
+        return NULL;
+    memcpy(weights, (const uint8_t *)data + sizeof(hdr), KWS_EXPECT_FLOATS * sizeof(float));
+    return kws_engine_init_from_header_and_weights(hdr, weights);
+}
+
+kws_engine_t *kws_engine_create(const char *model_path)
+{
+    if (!model_path || !model_path[0])
+        return NULL;
+    FILE *fp = fopen(model_path, "rb");
+    if (!fp)
+        return NULL;
+
+    uint32_t hdr[6];
+    if (fread(hdr, sizeof(uint32_t), 6, fp) != 6) {
+        fclose(fp);
+        return NULL;
+    }
+    if (hdr[0] != KWS_MAGIC || hdr[1] != 1u ||
+        hdr[2] != KWS_N_MELS || hdr[3] != KWS_WIN_FRAMES ||
+        hdr[4] != KWS_EXPECT_FLOATS) {
+        fclose(fp);
+        return NULL;
+    }
+
+    float *weights = (float *)malloc(KWS_EXPECT_FLOATS * sizeof(float));
+    if (!weights) {
+        fclose(fp);
+        return NULL;
+    }
+    if (fread(weights, sizeof(float), KWS_EXPECT_FLOATS, fp) != KWS_EXPECT_FLOATS) {
+        free(weights);
+        fclose(fp);
+        return NULL;
+    }
+    fclose(fp);
+    return kws_engine_init_from_header_and_weights(hdr, weights);
+}
+
+void kws_engine_destroy(kws_engine_t *eng)
+{
+    if (!eng) return;
+    free(eng->weights);
+    free(eng);
+}
+
+void kws_engine_reset(kws_engine_t *eng)
+{
+    if (!eng) return;
+    memset(eng->pcm_buf, 0, sizeof(eng->pcm_buf));
+    memset(eng->mel_ring, 0, sizeof(eng->mel_ring));
+    eng->pcm_fill = 0;
+    eng->prev_sample = 0.0f;
+    eng->ring_pos = 0;
+    eng->frames_seen = 0;
+    eng->hop_accum = 0;
+    eng->consec_hits = 0;
+    eng->cooldown_steps = 0;
+}
+
+void kws_engine_set_threshold(kws_engine_t *eng, float threshold)
+{
+    if (!eng) return;
+    if (threshold >= 0.50f && threshold <= 0.99f)
+        eng->threshold = threshold;
+}
+
+int kws_engine_feed_mono(kws_engine_t *eng, const int16_t *pcm, int n_samples, float *out_prob)
+{
+    if (!eng || !pcm || n_samples <= 0)
+        return 0;
+
+    int triggered = 0;
+    float max_p = 0.0f;
+
+    for (int i = 0; i < n_samples; i++) {
+        float x = (float)pcm[i] * (1.0f / 32768.0f);
+        float emph = x - 0.97f * eng->prev_sample;
+        eng->prev_sample = x;
+
+        eng->pcm_buf[eng->pcm_fill++] = emph;
+        if (eng->pcm_fill == KWS_WIN_LEN) {
+            compute_frame_log_mel(eng, eng->pcm_buf, eng->mel_ring[eng->ring_pos]);
+            eng->ring_pos = (eng->ring_pos + 1) & (KWS_WIN_FRAMES - 1);
+            eng->frames_seen++;
+            eng->hop_accum++;
+
+            /* Slide PCM window by KWS_HOP_LEN (160 samples = 10ms) */
+            memmove(eng->pcm_buf, eng->pcm_buf + KWS_HOP_LEN,
+                    (KWS_WIN_LEN - KWS_HOP_LEN) * sizeof(float));
+            eng->pcm_fill = KWS_WIN_LEN - KWS_HOP_LEN;
+
+            if (eng->frames_seen >= KWS_WIN_FRAMES && eng->hop_accum >= KWS_INFER_STRIDE) {
+                eng->hop_accum = 0;
+                if (eng->cooldown_steps > 0) {
+                    eng->cooldown_steps--;
+                    eng->consec_hits = 0;
+                    continue;
+                }
+                float prob = run_ring_inference(eng);
+                if (prob > max_p) max_p = prob;
+
+                float hi_thr = eng->threshold + 0.08f;
+                if (hi_thr > 0.96f) hi_thr = 0.96f;
+
+                if (prob >= eng->threshold) {
+                    eng->consec_hits++;
+                    if (eng->consec_hits >= 2 || prob >= hi_thr) {
+                        triggered = 1;
+                        eng->consec_hits = 0;
+                        eng->cooldown_steps = KWS_COOLDOWN_INF;
+                    }
+                } else {
+                    eng->consec_hits = 0;
+                }
+            }
+        }
+    }
+
+    if (out_prob)
+        *out_prob = max_p;
+    return triggered;
+}
+
+int kws_engine_feed_3ch(kws_engine_t *eng, const int16_t *pcm_3ch, int n_frames, float *out_prob)
+{
+    if (!eng || !pcm_3ch || n_frames <= 0)
+        return 0;
+
+    int triggered = 0;
+    float max_p = 0.0f;
+    int16_t mono[512];
+    int offset = 0;
+
+    while (offset < n_frames) {
+        int chunk = n_frames - offset;
+        if (chunk > 512) chunk = 512;
+        for (int i = 0; i < chunk; i++) {
+            mono[i] = pcm_3ch[(offset + i) * 3]; /* channel 0 = primary mic */
+        }
+        float p = 0.0f;
+        if (kws_engine_feed_mono(eng, mono, chunk, &p))
+            triggered = 1;
+        if (p > max_p) max_p = p;
+        offset += chunk;
+    }
+
+    if (out_prob)
+        *out_prob = max_p;
+    return triggered;
+}
+
+float kws_engine_score_window(kws_engine_t *eng, const int16_t *pcm_win, int n_samples)
+{
+    if (!eng || !pcm_win || n_samples <= 0)
+        return 0.0f;
+
+    const int win_samples = (KWS_WIN_FRAMES - 1) * KWS_HOP_LEN + KWS_WIN_LEN;
+    float *emph = (float *)calloc((size_t)win_samples, sizeof(float));
+    if (!emph)
+        return 0.0f;
+
+    int copy_n = (n_samples < win_samples) ? n_samples : win_samples;
+    float prev = 0.0f;
+    for (int i = 0; i < copy_n; i++) {
+        float x = (float)pcm_win[i] * (1.0f / 32768.0f);
+        emph[i] = (i == 0) ? x : (x - 0.97f * prev);
+        prev = x;
+    }
+
+    for (int t = 0; t < KWS_WIN_FRAMES; t++) {
+        compute_frame_log_mel(eng, emph + t * KWS_HOP_LEN, eng->mel_ring[t]);
+    }
+    free(emph);
+
+    eng->ring_pos = 0;
+    return run_ring_inference(eng);
+}
