@@ -31,7 +31,7 @@
 #include "plog.h"
 
 /* 供 strings / 日志识别当前二进制是否带钩子 */
-const char g_zb_asr_auth_hook_marker[] = "ZB_ASR_AUTH_HOOK_V2";
+const char g_zb_asr_auth_hook_marker[] = "ZB_ASR_AUTH_HOOK_V3";
 
 /* 钩子提供给唤醒引擎的授权信息。引擎从中取 productId / deviceid 等字段拼鉴权配置,
  * 鉴权本身已被下方 dds_* 钩子放行, 因此这里只需是结构合法的 JSON。 */
@@ -141,10 +141,23 @@ int dds_auth_do(const char *a, const char *b)
     return 0;
 }
 
-/* dds_get_auth_result: 返回 1 表示鉴权通过 */
-int dds_get_auth_result(void)
+/* dds_get_auth_result: 返回鉴权结果。
+ * libdds / libauth 内有 assert(auth_result != ((void *)0)) 形式的判空, 说明调用方把返回值当
+ * 指针使用; 真机实测返回整数 1 时 asr_engine_init 在取到 license 后静默失败且不写
+ * /tmp/saveprofile.txt。因此返回指向静态可打印串(256 字符, 与原厂 profile 等长)的指针,
+ * ARM EABI 下指针与整数同为 r0 返回, 对按整数判真的调用方同样成立。 */
+char *dds_get_auth_result(void)
 {
-    return 1;
+    static char s_result[257];
+    static int s_built = 0;
+    if (!s_built)
+    {
+        for (int i = 0; i < 256; i++)
+            s_result[i] = (char)('A' + (i * 7) % 26);
+        s_result[256] = '\0';
+        s_built = 1;
+    }
+    return s_result;
 }
 
 /* dds_auth_release: 释放鉴权资源, 钩子下无资源可释放 */
