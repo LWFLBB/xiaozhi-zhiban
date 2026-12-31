@@ -89,6 +89,16 @@ static int read_bl_power(void)
     return (c == '0') ? 0 : 1;
 }
 
+static void set_tp_key_led(int on)
+{
+    char path[64];
+    for (int i = 0; i < 8; i++)
+    {
+        snprintf(path, sizeof(path), "/sys/class/input/input%d/bl_onoff", i);
+        write_sysfs(path, on ? "1" : "0");
+    }
+}
+
 static void screen_off_apply(void)
 {
     if (g_dc.screen_off)
@@ -96,8 +106,9 @@ static void screen_off_apply(void)
     g_dc.saved_brightness = read_brightness(200);
     if (write_sysfs(BL_POWER, "1") == 0)
     {
+        set_tp_key_led(0);
         g_dc.screen_off = 1;
-        PLOG_I("DISP", "息屏 (saved brightness=%d)", g_dc.saved_brightness);
+        PLOG_I("DISP", "息屏 (saved brightness=%d, 按键灯已熄灭)", g_dc.saved_brightness);
     }
 }
 
@@ -109,8 +120,9 @@ static void screen_on_restore(const char *reason)
     snprintf(buf, sizeof(buf), "%d", g_dc.saved_brightness > 0 ? g_dc.saved_brightness : 200);
     write_sysfs(BL_POWER, "0");
     write_sysfs(BL_BRIGHTNESS, buf);
+    set_tp_key_led(1);
     g_dc.screen_off = 0;
-    PLOG_I("DISP", "亮屏 (%s, brightness=%s)", reason, buf);
+    PLOG_I("DISP", "亮屏 (%s, brightness=%s, 按键灯已点亮)", reason, buf);
 }
 
 static void *dc_thread_func(void *arg)
