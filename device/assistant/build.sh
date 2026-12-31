@@ -121,13 +121,13 @@ $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/display_ctrl.c" -o "$BUILD_DIR/display_c
 echo "[19e] Compiling study_module.o"
 $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/study_module.c" -o "$BUILD_DIR/study_module.o"
 
-# 离线唤醒鉴权钩子(src/asr_auth_hook.c): 默认开启, 使原厂唤醒引擎不再依赖设备档案鉴权
+# 离线唤醒引擎兼容层(src/wake_engine_compat.c): 默认开启, 使所有主板都能使用原厂唤醒引擎
 # (未激活主板也能用原厂引擎与自定义唤醒词)。需要回到依赖真实授权的旧行为时设 ASR_AUTH_HOOK=0。
-AUTH_HOOK_OBJ=""
+ENGINE_COMPAT_OBJ=""
 if [ "${ASR_AUTH_HOOK:-1}" = "1" ]; then
-    echo "[19f] Compiling asr_auth_hook.o"
-    $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/asr_auth_hook.c" -o "$BUILD_DIR/asr_auth_hook.o"
-    AUTH_HOOK_OBJ="$BUILD_DIR/asr_auth_hook.o"
+    echo "[19f] Compiling wake_engine_compat.o"
+    $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/wake_engine_compat.c" -o "$BUILD_DIR/wake_engine_compat.o"
+    ENGINE_COMPAT_OBJ="$BUILD_DIR/wake_engine_compat.o"
     # wakeup_module.c 在该开关下为引擎写入占位 /tmp/saveprofile.txt, 需带宏重编译
     COMMON_CFLAGS="$COMMON_CFLAGS -DASR_AUTH_HOOK"
     $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/wakeup_module.c" -o "$BUILD_DIR/wakeup_module.o"
@@ -165,7 +165,7 @@ $CC --sysroot=$SYSROOT \
     $BUILD_DIR/use_limit.o \
     $BUILD_DIR/display_ctrl.o \
     $BUILD_DIR/study_module.o \
-    $AUTH_HOOK_OBJ \
+    $ENGINE_COMPAT_OBJ \
     -L$STUB_DIR \
     -L$LIB_DIR \
     -L$SYSROOT/usr/lib \

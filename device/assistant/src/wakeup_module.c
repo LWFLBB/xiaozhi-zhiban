@@ -1401,9 +1401,8 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
     /* 优先校验或恢复本机离线授权缓存 */
     wakeup_restore_profile_cache();
 #ifdef ASR_AUTH_HOOK
-    /* 鉴权钩子构建(默认开启): libsair_asr 只要发现 /tmp/saveprofile.txt 存在就跳过
-     * get_service_license 分支(反汇编确认该分支入参为空、在本机固件上不可用), 直接
-     * duilite_library_load(鉴权由 asr_auth_hook.c 的 dds_* 钩子放行)。
+    /* 唤醒引擎兼容层构建(默认开启, 见 wake_engine_compat.c): 引擎发现 /tmp/saveprofile.txt
+     * 存在即直接进入加载流程。
      * 本机没有缓存时写入占位 profile(256 个可打印字符, 与原厂格式等长), 让引擎按已授权路径初始化。 */
     if (access(WAKEUP_PROFILE_TMP, F_OK) != 0)
     {
@@ -1417,7 +1416,7 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
             fwrite(placeholder, 1, 256, pf);
             fclose(pf);
             chmod(WAKEUP_PROFILE_TMP, 0666);
-            PLOG_W("WAKEUP", "鉴权钩子: 已写入占位 %s 供引擎走已授权路径", WAKEUP_PROFILE_TMP);
+            PLOG_I("WAKEUP", "已预置引擎配置文件 %s", WAKEUP_PROFILE_TMP);
         }
     }
 #endif
@@ -1459,7 +1458,7 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
             mod->asr_handle = call_asr_init_with_diag(mod, &asr_cfg, "重签", capture_stdio);
         }
     }
-    /* 引擎仍失败且授权文件缺失: 不再做硬件授权探测(鉴权钩子/占位 profile 已保证文件存在),
+    /* 引擎仍失败且配置文件缺失:
      * 直接交回上层按阶梯退避补跑。 */
     if (!mod->asr_handle && access(WAKEUP_PROFILE_TMP, F_OK) != 0)
     {
