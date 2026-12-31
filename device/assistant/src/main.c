@@ -794,6 +794,7 @@ static int pre_applib_init(void)
 {
     int is_hot_update = 0;
     int sair_entry_exists = 0;
+    int stale_pid = 0; /* app_running_list 中属于已退出 sair 进程的残留条目 pid */
 
     /* sair 是 Assistant 的二进制文件名（平台约束不可改名） */
     unlink("/var/upgrade/sair_old");
@@ -827,12 +828,43 @@ static int pre_applib_init(void)
 
                 if (name_ptr[0] != '\0' && strstr(name_ptr, "sair") != NULL)
                 {
+                    /* 条目属于已不存在的进程 = 上一个 sair 崩溃/被杀后的残留。
+                     * 2026-12-31 真机: boot_watchdog 重拉的 sair 看到该残留就跳过注册,
+                     * applib_init 失败、g_this_app_info 为空、平台看门狗被禁用, 唤醒后
+                     * 一起播应答音进程就被平台杀掉(每 13s 循环一次)。这里直接清掉残留,
+                     * 让下方按冷启动重新注册, 并清理死进程留下的服务 socket/共享内存。 */
+                    if (entry_pid != my_pid && entry_pid > 0 && kill(entry_pid, 0) != 0 && errno == ESRCH)
+                    {
+                        PLOG_W("BOOT", "app_running_list 中 sair 条目属于已退出进程 pid=%d, 清理残留", entry_pid);
+                        memset(entry, 0, 0x188);
+                        stale_pid = entry_pid;
+                        continue;
+                    }
                     sair_entry_exists = 1;
                     if (entry_pid == my_pid)
                     {
                         is_hot_update = 1;
                     }
                 }
+            }
+
+            if (stale_pid > 0)
+            {
+                unlink("/tmp/service/sair");
+                DIR *shm_dir = opendir("/dev/shm");
+                if (shm_dir)
+                {
+                    struct dirent *ent;
+                    char pid_prefix[32];
+                    snprintf(pid_prefix, sizeof(pid_prefix), "sair_%d_", stale_pid);
+                    while ((ent = readdir(shm_dir)) != NULL)
+                    {
+                        if (strstr(ent->d_name, pid_prefix) == ent->d_name)
+                            shm_unlink(ent->d_name);
+                    }
+                    closedir(shm_dir);
+                }
+                PLOG_I("BOOT", "已清理残留 sair 服务 socket 与 /dev/shm/sair_%d_*", stale_pid);
             }
 
             if (is_hot_update)
