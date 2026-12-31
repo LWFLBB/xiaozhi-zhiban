@@ -10,6 +10,7 @@
 typedef struct {
     pthread_t thread;
     int thread_created;
+    int wake_pipe[2];   /* destroy 自唤醒管道, 替代 sleep(10) 使退出不等 10s */
     volatile int running;
     void* sair_app_info;
     int shm_fd;

@@ -8,6 +8,7 @@ typedef struct {
     int fd;
     pthread_t thread;
     int thread_created;
+    int wake_pipe[2];   /* destroy 自唤醒管道: 线程 poll 同时等待事件 fd 与管道, 关闭时零延迟退出 */
     volatile int running;
     volatile int pending_key;
     void (*on_key)(int key_code, void* user_data);

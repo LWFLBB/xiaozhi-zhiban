@@ -18,6 +18,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <time.h>
+#include <poll.h>
+#include <errno.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -195,7 +197,19 @@ static void *watchdog_thread_func(void *arg)
             PLOG_I("MEM", "VSZ=%dKB RSS=%dKB", vsz, rss);
         }
 
-        sleep(10);
+        /* 等待 10s, 但同时监听 destroy 的自唤醒管道, 退出时不必干等 */
+        if (wd->wake_pipe[0] >= 0)
+        {
+            struct pollfd pfd;
+            pfd.fd = wd->wake_pipe[0];
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            (void)poll(&pfd, 1, 10000);
+        }
+        else
+        {
+            sleep(10);
+        }
     }
 
     PLOG_I("WD", "看门狗喂狗线程已退出");
@@ -214,6 +228,14 @@ int watchdog_init(watchdog_t *wd)
         return -1;
     memset(wd, 0, sizeof(watchdog_t));
     wd->shm_fd = -1;
+    wd->wake_pipe[0] = -1;
+    wd->wake_pipe[1] = -1;
+    if (pipe(wd->wake_pipe) != 0)
+    {
+        wd->wake_pipe[0] = -1;
+        wd->wake_pipe[1] = -1;
+        PLOG_W("WD", "自唤醒管道创建失败(退出时将多等至多 10s): %d", errno);
+    }
     wd->running = 1;
     wd->timeout_ms = WD_TIMEOUT_ACTIVE;
     wd->feed_fail_count = 0;
@@ -259,11 +281,22 @@ void watchdog_destroy(watchdog_t *wd)
     if (!wd)
         return;
     wd->running = 0;
+    if (wd->wake_pipe[1] >= 0)
+    {
+        char c = 'X';
+        ssize_t wr = write(wd->wake_pipe[1], &c, 1);
+        (void)wr;
+    }
     if (wd->thread_created)
     {
         pthread_join(wd->thread, NULL);
         wd->thread_created = 0;
     }
+    if (wd->wake_pipe[0] >= 0)
+        close(wd->wake_pipe[0]);
+    if (wd->wake_pipe[1] >= 0)
+        close(wd->wake_pipe[1]);
+    wd->wake_pipe[0] = wd->wake_pipe[1] = -1;
     if (wd->shm_ptr)
     {
         munmap(wd->shm_ptr, APP_RUNNING_LIST_SIZE);

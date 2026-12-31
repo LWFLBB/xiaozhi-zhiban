@@ -20,6 +20,7 @@
 #include <signal.h>
 #include <errno.h>
 #include <sys/prctl.h>
+#include <poll.h>
 #include <linux/input.h>
 
 /* 动态定位触摸节点(I1 §3)：扫描 /proc/bus/input/devices 中 N: Name="goodix-ts"
@@ -117,9 +118,38 @@ static void *touchkey_thread_func(void *arg)
     /* 主事件循环：读取并处理按键事件
      * (2026-08-31 改阻塞读: 原 O_NONBLOCK+10ms 轮询=每秒100次空唤醒,
      * 持续打断内核深睡驻留, 设备空闲发烫贡献源; 阻塞读事件到达即返回,
-     * 按键延迟反而更低。destroy 经 close(fd) 使 read 返回错误退出) */
+     * 按键延迟反而更低。)
+     * 2026-12-31 实测: Linux 上另一线程 close(fd) 并不会让阻塞中的 read() 返回,
+     * 线程会一直等到下一次触摸事件才退出(真机退出流程因此卡 80s)。改为 poll()
+     * 同时等待 事件fd + 自唤醒管道: 空闲时仍是零轮询的阻塞等待, destroy 写管道即退。 */
     while (tk->running)
     {
+        struct pollfd pfd[2];
+        int nfds = 1;
+        pfd[0].fd = tk->fd;
+        pfd[0].events = POLLIN;
+        pfd[0].revents = 0;
+        if (tk->wake_pipe[0] >= 0)
+        {
+            pfd[1].fd = tk->wake_pipe[0];
+            pfd[1].events = POLLIN;
+            pfd[1].revents = 0;
+            nfds = 2;
+        }
+        int pr = poll(pfd, nfds, -1);
+        if (pr < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            if (tk->running)
+                PLOG_E("KEY", "poll 错误: %d", errno);
+            break;
+        }
+        if (!tk->running)
+            break;
+        if (!(pfd[0].revents & (POLLIN | POLLERR | POLLHUP)))
+            continue; /* 仅自唤醒管道触发 */
+
         int n = read(tk->fd, &ev, sizeof(ev));
         if (n < 0)
         {
@@ -186,6 +216,14 @@ int touch_key_init(touch_key_t *tk,
     tk->on_key = on_key;
     tk->user_data = user_data;
     tk->fd = -1;
+    tk->wake_pipe[0] = -1;
+    tk->wake_pipe[1] = -1;
+    if (pipe(tk->wake_pipe) != 0)
+    {
+        tk->wake_pipe[0] = -1;
+        tk->wake_pipe[1] = -1;
+        PLOG_W("KEY", "自唤醒管道创建失败(退化为纯阻塞读): %d", errno);
+    }
     tk->running = 1;
 
     /* 创建监听线程，设置64KB栈大小 */
@@ -219,17 +257,28 @@ void touch_key_destroy(touch_key_t *tk)
     if (!tk)
         return;
     tk->running = 0;
-    /* 关闭设备节点，使read()返回错误以退出线程循环 */
-    if (tk->fd >= 0)
+    /* 写自唤醒管道让 poll() 立即返回(仅 close(fd) 唤不醒阻塞中的 read) */
+    if (tk->wake_pipe[1] >= 0)
     {
-        close(tk->fd);
-        tk->fd = -1;
+        char c = 'X';
+        (void)!write(tk->wake_pipe[1], &c, 1);
     }
     /* 等待线程退出 */
     if (tk->thread_created)
     {
         pthread_join(tk->thread, NULL);
         tk->thread_created = 0;
+    }
+    if (tk->wake_pipe[0] >= 0)
+        close(tk->wake_pipe[0]);
+    if (tk->wake_pipe[1] >= 0)
+        close(tk->wake_pipe[1]);
+    tk->wake_pipe[0] = tk->wake_pipe[1] = -1;
+    /* 线程退出后再关闭设备节点 */
+    if (tk->fd >= 0)
+    {
+        close(tk->fd);
+        tk->fd = -1;
     }
     PLOG_I("KEY", "触摸按键线程已停止");
 }
