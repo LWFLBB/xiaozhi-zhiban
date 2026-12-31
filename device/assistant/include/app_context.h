@@ -71,6 +71,7 @@ typedef struct app_context_t {
     volatile int pending_wakeup;
     volatile int pending_wakeup_type;
     volatile int pending_cleaning_done;
+    volatile int pending_connect_fail;
     int running;
     char client_id[64];
     char device_mac[18];

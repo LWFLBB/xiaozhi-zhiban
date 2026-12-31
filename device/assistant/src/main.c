@@ -1701,18 +1701,21 @@ static void wake_reply_stop_and_join(app_context_t *app)
     if (!app)
         return;
     app->wake_reply_abort = 1;
+    if (app->player_initialized)
+    {
+        app->player.aborted = true;
+    }
     if (app->wake_reply_thread_active)
     {
         if (!pthread_equal(pthread_self(), app->wake_reply_thread))
         {
-            if (app->player_initialized)
-            {
-                app->player.aborted = true;
-                audio_player_stop(&app->player);
-            }
             pthread_join(app->wake_reply_thread, NULL);
             app->wake_reply_thread_active = 0;
         }
+    }
+    if (app->player_initialized)
+    {
+        audio_player_stop(&app->player);
     }
     app->wake_reply_playing = 0;
     app->hello_pending_after_wake_reply = 0;
@@ -1842,7 +1845,8 @@ static void wake_reply_start(app_context_t *app)
  * @param arg app_context_t指针
  * @return NULL
  */
-/* 关闭 Realtek wlan_8189fs 深度省电(LPS)，防止语音播报时无线射频休眠导致丢包断流 */
+/* 关闭 Realtek wlan_8189fs 深度省电(LPS)，防止语音播报时无线射频休眠导致丢包断流。
+ * 仅走无阻塞 sysfs 写入，避免在多线程建连热路径中调用 system() fork shell 造成阻塞与竞态。 */
 static void disable_wifi_lps(void)
 {
     int pfd = open("/sys/module/wlan_8189fs/parameters/rtw_power_mgnt", O_WRONLY);
@@ -1851,7 +1855,18 @@ static void disable_wifi_lps(void)
         write(pfd, "0", 1);
         close(pfd);
     }
-    system("/usr/sbin/iwpriv wlan0 pm_set lps=0 2>/dev/null; /usr/sbin/iw dev wlan0 set power_save off 2>/dev/null");
+}
+
+static void notify_connect_fail(app_context_t *app)
+{
+    app->connecting = 0;
+    app->pending_connect_fail = 1;
+    if (app->self_pipe[1] >= 0)
+    {
+        char c = 'F';
+        write(app->self_pipe[1], &c, 1);
+    }
+    kill(getpid(), SIGUSR1);
 }
 
 static void *connect_thread_func(void *arg)
@@ -1866,6 +1881,12 @@ static void *connect_thread_func(void *arg)
         sigaddset(&block_set, SIGUSR2);
         sigaddset(&block_set, SIGUSR1);
         pthread_sigmask(SIG_BLOCK, &block_set, NULL);
+    }
+
+    if (!app->connecting || !g_running)
+    {
+        PLOG_W("CONN", "连接线程启动前已取消");
+        return NULL;
     }
 
     PLOG_I("CONN", "连接线程启动 (唤醒后+%llums)",
@@ -1897,14 +1918,18 @@ static void *connect_thread_func(void *arg)
     proto_config.frame_duration = 60;
     proto_config.ping_interval_ms = app->ws_ping_interval_ms;
 
+    if (!app->connecting || !g_running)
+    {
+        PLOG_W("CONN", "连接在初始化前被取消");
+        return NULL;
+    }
+
     int init_ret = protocol_handler_init(&app->proto, &proto_config);
     if (init_ret != 0)
     {
         PLOG_E("CONN", "protocol_handler_init 失败: %d", init_ret);
         app->proto_initialized = 0;
-        app->connecting = 0;
-        app->connect_thread_active = 0;
-        state_machine_transition(&app->sm, kStateCleaning);
+        notify_connect_fail(app);
         return NULL;
     }
 
@@ -1927,7 +1952,6 @@ static void *connect_thread_func(void *arg)
         protocol_handler_disconnect(&app->proto);
         protocol_handler_destroy(&app->proto);
         app->proto_initialized = 0;
-        app->connect_thread_active = 0;
         return NULL;
     }
     /* 首次连接失败则重试一次 */
@@ -1938,17 +1962,28 @@ static void *connect_thread_func(void *arg)
         {
             usleep(100000);
         }
-        if (app->connecting && g_running)
+        if (!app->connecting || !g_running)
         {
-            connect_ret = protocol_handler_connect(&app->proto);
+            PLOG_W("CONN", "连接重试等待期间被取消");
+            protocol_handler_disconnect(&app->proto);
+            protocol_handler_destroy(&app->proto);
+            app->proto_initialized = 0;
+            return NULL;
         }
+        connect_ret = protocol_handler_connect(&app->proto);
+    }
+    if (!app->connecting)
+    {
+        PLOG_W("CONN", "连接在重试过程中被取消");
+        protocol_handler_disconnect(&app->proto);
+        protocol_handler_destroy(&app->proto);
+        app->proto_initialized = 0;
+        return NULL;
     }
     if (connect_ret != 0)
     {
         PLOG_E("CONN", "重试后连接仍失败");
-        app->connecting = 0;
-        app->connect_thread_active = 0;
-        state_machine_transition(&app->sm, kStateCleaning);
+        notify_connect_fail(app);
         return NULL;
     }
 
@@ -1956,9 +1991,6 @@ static void *connect_thread_func(void *arg)
            proto_config.url, (unsigned long long)(get_time_ms() - app->session_start_ms));
 
     app->connecting = 0;
-    app->connect_thread_active = 0;
-    state_machine_transition(&app->sm, kStateConnecting);
-
     PLOG_I("CONN", "连接线程完成");
     return NULL;
 }
@@ -2231,13 +2263,12 @@ static void do_session_cleanup(app_context_t *app, uint64_t now, uint64_t prev_s
 
     app->last_cleaning_end_time_ms = now;
     app->in_session = 0;
+    app->pending_connect_fail = 0;
 
-    if (app->proto_initialized)
-    {
-        /* 连接线程可能仍在 DNS/TCP/握手阻塞中, 必须先等它退出;
-         * 它被取消时会自行销毁 proto (proto_initialized 置 0) */
-        wait_connect_thread_exit(app);
-    }
+    /* 无论 proto_initialized 是否已置 1，都必须先回收连接线程，防止快速按 BACK 键时
+     * 旧连接线程在后台继续初始化 app->proto 与下一轮会话并发踩踏或泄漏线程栈 */
+    wait_connect_thread_exit(app);
+
     if (app->proto_initialized)
     {
         if (protocol_handler_is_connected(&app->proto))
@@ -2338,15 +2369,26 @@ static void on_state_changed(xiaozhi_state_t from, xiaozhi_state_t to, void *use
             break;
         }
 
-        /* 启动连接线程 */
+        /* 启动连接线程前先兜底回收上一轮可能残留的连接线程句柄 */
+        wait_connect_thread_exit(app);
+
         app->mcp_tools_ready = 0;
+        app->pending_connect_fail = 0;
         app->connecting = 1;
-        app->connect_thread_active = 1;
         {
             pthread_attr_t attr;
             pthread_attr_init(&attr);
             pthread_attr_setstacksize(&attr, 64 * 1024);
-            pthread_create(&app->connect_thread, &attr, connect_thread_func, app);
+            if (pthread_create(&app->connect_thread, &attr, connect_thread_func, app) == 0)
+            {
+                app->connect_thread_active = 1;
+            }
+            else
+            {
+                PLOG_E("STATE", "创建连接线程失败");
+                app->connecting = 0;
+                app->pending_connect_fail = 1;
+            }
             pthread_attr_destroy(&attr);
         }
         break;
@@ -2449,10 +2491,15 @@ static void on_state_changed(xiaozhi_state_t from, xiaozhi_state_t to, void *use
         {
             wakeup_pause_feed(&app->wakeup);
         }
-        /* 断开协议连接 */
+        /* 若连接线程仍在运行，仅置取消标志唤醒它尽快退出（勿并发 disconnect）；
+         * 真正 disconnect + destroy 统一在 do_session_cleanup 的 wait_connect_thread_exit 之后单线程完成 */
         if (app->proto_initialized)
         {
-            if (protocol_handler_is_connected(&app->proto))
+            if (app->connect_thread_active)
+            {
+                protocol_handler_abort_connect(&app->proto);
+            }
+            else if (protocol_handler_is_connected(&app->proto))
             {
                 protocol_handler_disconnect(&app->proto);
             }
@@ -3801,6 +3848,17 @@ int main(int argc, char *argv[])
                     app->player.ts_queue = &app->proto.ts_queue;
                 }
                 state_machine_transition(&app->sm, kStateListening);
+            }
+        }
+
+        /* 连接线程失败转主线程安全清理（避免子线程直接并发调 state_machine_transition） */
+        if (app->pending_connect_fail)
+        {
+            app->pending_connect_fail = 0;
+            xiaozhi_state_t cur = state_machine_get_state(&app->sm);
+            if (cur == kStateConnecting)
+            {
+                state_machine_transition(&app->sm, kStateCleaning);
             }
         }
 

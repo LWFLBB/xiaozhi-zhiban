@@ -557,21 +557,21 @@ int kws_engine_feed_mono(kws_engine_t *eng, const int16_t *pcm, int n_samples, f
                     continue;
                 }
                 /* Dead-silence gate (< -57 dBFS): saves CPU & prevents electrical floor noise triggers */
-                if (stride_peak < 48 && eng->consec_hits == 0) {
+                if (stride_peak < 96 && eng->consec_hits == 0) {
                     continue;
                 }
                 int cls = 0;
                 float prob = run_ring_inference(eng, &cls);
                 if (prob > max_p) max_p = prob;
 
-                float hi_thr = 0.992f;
                 if (prob >= eng->threshold) {
                     if (eng->last_cls == cls)
                         eng->consec_hits++;
                     else
                         eng->consec_hits = 1;
                     eng->last_cls = cls;
-                    if (eng->consec_hits >= 2 || prob >= hi_thr) {
+                    /* 统一要求连续 2 步 (160ms) 稳定命中，彻底杜绝单帧环境噪声毛刺误唤醒 */
+                    if (eng->consec_hits >= 2) {
                         triggered = cls; /* 1=智伴智伴, 2=你好小智 */
                         eng->consec_hits = 0;
                         eng->last_cls = 0;
