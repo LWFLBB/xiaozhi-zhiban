@@ -85,6 +85,7 @@ typedef struct app_context_t {
     pthread_mutex_t msg_mutex;
     pthread_t msg_thread;
     int msg_thread_running;
+    volatile int msg_thread_exited;   /* 消息线程已跑完循环, 主线程可安全 join */
 
     volatile int pending_api_wakeup;
     volatile int pending_stop_request;   /* smart_player仲裁/AI_STOP(1004): 请求停当前会话 */

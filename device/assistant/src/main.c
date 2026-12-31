@@ -1558,6 +1558,7 @@ static void *msg_thread_func(void *arg)
     }
 
     PLOG_I("MSG", "消息接收线程退出");
+    app->msg_thread_exited = 1;
     return NULL;
 }
 
@@ -4089,7 +4090,23 @@ int main(int argc, char *argv[])
         if (app->self_pipe[1] >= 0)
             write(app->self_pipe[1], &c, 1);
     }
-    pthread_join(app->msg_thread, NULL);
+    /* get_msg() 阻塞在平台库内部的 poll, 仅清 msg_thread_running 唤不醒它:
+     * 2026-12-31 实测 SIGTERM 后主线程永久卡在这个 pthread_join(futex_wait),
+     * 进程留着十余个线程退不掉, 只能 kill -9。先 exit_msg_loop() 让 get_msg 返回,
+     * 再做有上限的等待; 超时则 detach 放行, 绝不让退出路径无限期挂起。 */
+    exit_msg_loop();
+    for (int i = 0; i < 200 && !app->msg_thread_exited; i++)
+        usleep(10000);
+    if (app->msg_thread_exited)
+    {
+        pthread_join(app->msg_thread, NULL);
+    }
+    else
+    {
+        PLOG_W("MAIN", "消息接收线程 2s 内未退出, 放弃 join 继续清理");
+        pthread_detach(app->msg_thread);
+    }
+    PLOG_I("MAIN", "退出清理: 消息线程已收尾");
 
     /* 等待录音线程结束 */
     app->recorder_running = 0;
@@ -4115,8 +4132,10 @@ int main(int argc, char *argv[])
     {
         audio_recorder_module_destroy(&app->recorder_mod);
     }
+    PLOG_I("MAIN", "退出清理: 会话/播放/录音模块已释放");
 
     wakeup_destroy(&app->wakeup);
+    PLOG_I("MAIN", "退出清理: 唤醒模块已释放");
     touch_key_destroy(&app->touch_key);
     if (app->mcp_initialized)
     {
