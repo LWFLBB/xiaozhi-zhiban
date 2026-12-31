@@ -3818,25 +3818,34 @@ int main(int argc, char *argv[])
         }
 
         /* 唤醒自愈补跑 wakeup_init:
-         * 若冷启动瞬间硬件服务尚未就绪或待联网拉取授权导致开机首次 wakeup_init 失败，
-         * 在 Idle/Activating 空闲态按阶梯退避自动补跑（前 4 次每 3s，后 4 次每 10s），成功后立即开启唤醒检测！ */
+         * 若冷启动瞬间硬件服务尚未就绪导致开机首次 wakeup_init 失败，
+         * 在 Idle/Activating 空闲态按阶梯退避持续自动补跑（前 6 次每 3s，后 12 次每 10s，之后每 30s，
+         * 离线/在线均生效；且 Wi-Fi 刚连上瞬间立即补跑一次），成功后立即开启唤醒检测！ */
         if (!app->wakeup.initialized)
         {
             static uint64_t s_last_wakeup_retry_ms = 0;
             static int s_wakeup_retry_cnt = 0;
+            static int s_wakeup_prev_net = 0;
             xiaozhi_state_t w_st = state_machine_get_state(&app->sm);
-            if ((w_st == kStateIdle || w_st == kStateActivating) && s_wakeup_retry_cnt < 8)
+            if (w_st == kStateIdle || w_st == kStateActivating)
             {
                 uint64_t now_ms = get_time_ms();
-                uint64_t interval_ms = (s_wakeup_retry_cnt < 4) ? 3000ULL : 10000ULL;
+                uint64_t interval_ms = (s_wakeup_retry_cnt < 6) ? 3000ULL
+                                       : (s_wakeup_retry_cnt < 18) ? 10000ULL : 30000ULL;
+                int net_now = check_network();
+                int net_edge = (net_now && !s_wakeup_prev_net);
+                s_wakeup_prev_net = net_now;
                 if (s_last_wakeup_retry_ms == 0)
+                {
                     s_last_wakeup_retry_ms = now_ms;
-                else if (now_ms - s_last_wakeup_retry_ms >= interval_ms &&
-                         (s_wakeup_retry_cnt == 0 || check_network()))
+                }
+                else if ((net_edge && now_ms - s_last_wakeup_retry_ms >= 1500ULL) ||
+                         now_ms - s_last_wakeup_retry_ms >= interval_ms)
                 {
                     s_last_wakeup_retry_ms = now_ms;
                     s_wakeup_retry_cnt++;
-                    PLOG_I("WAKEUP", "后台自愈补跑 wakeup_init (第 %d/8 次)...", s_wakeup_retry_cnt);
+                    PLOG_I("WAKEUP", "后台自愈补跑 wakeup_init (第 %d 次, net=%d)...",
+                           s_wakeup_retry_cnt, net_now);
                     int wret = wakeup_init(&app->wakeup, &app->audio_disp, on_wakeup_event, app);
                     PLOG_I("WAKEUP", "后台补跑 wakeup_init 返回值=%d", wret);
                     if (wret == 0)

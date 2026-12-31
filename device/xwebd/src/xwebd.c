@@ -1593,8 +1593,55 @@ static int handle_get_assistant_env(int fd, const char *body, const char *query)
  * 避免用户连续保存自定义唤醒词重启、工作台重启、OTA/复位等正常操作被误判为
  * 崩溃循环而触发紧急回退（删除 sair/xwebd/launcher 并还原唤醒配置）。
  */
+static void maybe_persist_saveprofile_cache(void)
+{
+    const char *src_path = "/tmp/saveprofile.txt";
+    const char *cache_path = "/var/upgrade/.saveprofile.cache";
+    struct stat cst;
+    if (stat(cache_path, &cst) == 0 && (cst.st_size < 128 || cst.st_size > 4096)) {
+        unlink(cache_path);
+    }
+    struct stat st;
+    if (stat(src_path, &st) != 0 || st.st_size < 128 || st.st_size > 4096)
+        return;
+    int sfd = open(src_path, O_RDONLY);
+    if (sfd < 0)
+        return;
+    char buf[4096];
+    ssize_t n = read(sfd, buf, sizeof(buf));
+    close(sfd);
+    if (n < 128 || n != st.st_size)
+        return;
+    ssize_t printable = 0;
+    for (ssize_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c >= 0x21 && c <= 0x7e)
+            printable++;
+        else if (c != ' ' && c != '\r' && c != '\n' && c != '\t')
+            return;
+    }
+    if (printable < 128)
+        return;
+    if (stat(cache_path, &cst) == 0 && cst.st_size == n)
+        return;
+    const char *tmp_path = "/var/upgrade/.saveprofile.cache.tmp";
+    int dfd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (dfd < 0)
+        return;
+    ssize_t wn = write(dfd, buf, (size_t)n);
+    fsync(dfd);
+    close(dfd);
+    if (wn == n) {
+        if (rename(tmp_path, cache_path) != 0)
+            unlink(tmp_path);
+    } else {
+        unlink(tmp_path);
+    }
+}
+
 static void mark_graceful_reboot(void)
 {
+    maybe_persist_saveprofile_cache();
     int gfd = open("/var/upgrade/.graceful_reboot", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (gfd >= 0)
         close(gfd);
@@ -4132,10 +4179,7 @@ static int handle_ota_bundle(int client_fd, const char *query,
         }
     }
 
-    /* 重启前若内存已有有效离线唤醒授权 /tmp/saveprofile.txt，顺手持久化备份到 /var/upgrade/.saveprofile.cache */
-    if (access("/tmp/saveprofile.txt", R_OK) == 0 && access("/var/upgrade/.saveprofile.cache", R_OK) != 0) {
-        (void)ota_copy_atomic("/tmp/saveprofile.txt", "/var/upgrade/.saveprofile.cache", 0644);
-    }
+    /* mark_graceful_reboot() 内部已统一校验并持久化有效的 /tmp/saveprofile.txt */
 
     unlink(pkg_path);
     (void)system("rm -rf /mnt/udisk/.ota_stage/unpacked");

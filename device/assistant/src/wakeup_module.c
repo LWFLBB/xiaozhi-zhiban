@@ -22,6 +22,8 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <pthread.h>
 #include <sys/stat.h>
 
 /* 产品ID，用于DUI平台识别 */
@@ -546,16 +548,15 @@ static int load_config(void)
     int ret;
     int need_sync = 0;
 
-    /* 读取产品ID，缺失或被第三方固件写脏（非纯数字）时自愈回退默认值 */
+    /* 读取产品ID，缺失、为空或被第三方固件写脏（非纯数字）时自愈写回 config.bin，
+     * 注意 libsair_asr.so 内部直接调 get_config("DUI_AI_PRODUCT_ID")，必须落盘不能只改内存变量 */
     ret = get_config("DUI_AI_PRODUCT_ID", g_product_id, sizeof(g_product_id));
     if (ret < 0 || g_product_id[0] == '\0' || !is_digits_ascii(g_product_id))
     {
-        if (ret >= 0 && g_product_id[0] != '\0')
-        {
-            PLOG_W("WAKEUP", "持久化 DUI_AI_PRODUCT_ID 非法([%s]), 自愈重置为 278577032", g_product_id);
-            set_config("DUI_AI_PRODUCT_ID", "278577032", 10);
-            need_sync = 1;
-        }
+        PLOG_W("WAKEUP", "持久化 DUI_AI_PRODUCT_ID 缺失或非法(ret=%d val=[%s]), 自愈重置为 278577032",
+               ret, g_product_id);
+        set_config("DUI_AI_PRODUCT_ID", "278577032", 10);
+        need_sync = 1;
         snprintf(g_product_id, sizeof(g_product_id), "278577032");
     }
 
@@ -1124,38 +1125,92 @@ static void *call_asr_init_with_diag(wakeup_module_t *mod, asr_config_t *cfg,
 
 #define WAKEUP_PROFILE_TMP   "/tmp/saveprofile.txt"
 #define WAKEUP_PROFILE_CACHE "/var/upgrade/.saveprofile.cache"
+/* 有效本机授权为 256 B 可打印 ASCII 加密串；残缺桩文件（如 54 B）或含二进制脏字节的文件
+ * 一律视为无效并清理，严防脏缓存固化。 */
+#define WAKEUP_PROFILE_MIN   128
 
-/* 冷启动离线恢复本机思必驰授权缓存：
- * libsair_asr.so 检测到 /tmp/saveprofile.txt 存在且可读写时，会跳过 libupg.so 的
- * get_service_license()（该函数首行即检查 Wi-Fi，导致断网或 Wi-Fi 慢于 6 秒时失败）。 */
+static int is_valid_profile_buf(const char *buf, size_t n)
+{
+    if (!buf || n < WAKEUP_PROFILE_MIN || n > 4096)
+        return 0;
+    size_t printable = 0;
+    for (size_t i = 0; i < n; i++)
+    {
+        unsigned char c = (unsigned char)buf[i];
+        if (c >= 0x21 && c <= 0x7e)
+        {
+            printable++;
+        }
+        else if (c != ' ' && c != '\r' && c != '\n' && c != '\t')
+        {
+            return 0;
+        }
+    }
+    return (printable >= WAKEUP_PROFILE_MIN) ? 1 : 0;
+}
+
+/* 预检 /tmp/saveprofile.txt 并从持久化缓存离线恢复：
+ * 1) 若 /tmp/saveprofile.txt 已存在但长度/内容非法，立即清除防触发 dds 解密失败；
+ * 2) 若不存在，校验 /var/upgrade/.saveprofile.cache，合法则原子恢复到 /tmp/saveprofile.txt，
+ *    非法则顺手清理坏缓存。 */
 static void wakeup_restore_profile_cache(void)
 {
-    if (access(WAKEUP_PROFILE_TMP, R_OK | W_OK) == 0)
-        return;
+    struct stat tst;
+    if (stat(WAKEUP_PROFILE_TMP, &tst) == 0)
+    {
+        int valid_tmp = 0;
+        if (tst.st_size >= WAKEUP_PROFILE_MIN && tst.st_size <= 4096)
+        {
+            FILE *tf = fopen(WAKEUP_PROFILE_TMP, "rb");
+            if (tf)
+            {
+                char tbuf[4096];
+                size_t tn = fread(tbuf, 1, sizeof(tbuf), tf);
+                fclose(tf);
+                if (is_valid_profile_buf(tbuf, tn) && access(WAKEUP_PROFILE_TMP, R_OK | W_OK) == 0)
+                    valid_tmp = 1;
+            }
+        }
+        if (valid_tmp)
+            return;
+        PLOG_W("WAKEUP", "发现无效 %s (size=%ld), 已清理重建", WAKEUP_PROFILE_TMP, (long)tst.st_size);
+        unlink(WAKEUP_PROFILE_TMP);
+    }
+
     struct stat st;
-    if (stat(WAKEUP_PROFILE_CACHE, &st) != 0 || st.st_size < 32 || st.st_size > 4096)
+    if (stat(WAKEUP_PROFILE_CACHE, &st) != 0)
         return;
+    if (st.st_size < WAKEUP_PROFILE_MIN || st.st_size > 4096)
+    {
+        PLOG_W("WAKEUP", "清理残缺授权缓存 %s (size=%ld)", WAKEUP_PROFILE_CACHE, (long)st.st_size);
+        unlink(WAKEUP_PROFILE_CACHE);
+        return;
+    }
     FILE *src = fopen(WAKEUP_PROFILE_CACHE, "rb");
     if (!src)
         return;
     char buf[4096];
     size_t n = fread(buf, 1, sizeof(buf), src);
     fclose(src);
-    if (n < 32)
+    if (!is_valid_profile_buf(buf, n))
+    {
+        PLOG_W("WAKEUP", "清理内容损坏的授权缓存 %s (%zu B)", WAKEUP_PROFILE_CACHE, n);
+        unlink(WAKEUP_PROFILE_CACHE);
         return;
-    FILE *dst = fopen(WAKEUP_PROFILE_TMP, "wb");
+    }
+    const char *tmp_out = "/tmp/saveprofile.txt.tmp";
+    FILE *dst = fopen(tmp_out, "wb");
     if (!dst)
         return;
     size_t wn = fwrite(buf, 1, n, dst);
     fclose(dst);
-    if (wn == n)
+    if (wn == n && chmod(tmp_out, 0666) == 0 && rename(tmp_out, WAKEUP_PROFILE_TMP) == 0)
     {
-        chmod(WAKEUP_PROFILE_TMP, 0666);
         PLOG_I("WAKEUP", "已从本机持久化缓存恢复 %s (%zu B)", WAKEUP_PROFILE_TMP, n);
     }
     else
     {
-        unlink(WAKEUP_PROFILE_TMP);
+        unlink(tmp_out);
     }
 }
 
@@ -1163,7 +1218,7 @@ static void wakeup_restore_profile_cache(void)
 static void wakeup_save_profile_cache(void)
 {
     struct stat st;
-    if (stat(WAKEUP_PROFILE_TMP, &st) != 0 || st.st_size < 32 || st.st_size > 4096)
+    if (stat(WAKEUP_PROFILE_TMP, &st) != 0 || st.st_size < WAKEUP_PROFILE_MIN || st.st_size > 4096)
         return;
     FILE *src = fopen(WAKEUP_PROFILE_TMP, "rb");
     if (!src)
@@ -1171,7 +1226,7 @@ static void wakeup_save_profile_cache(void)
     char buf[4096];
     size_t n = fread(buf, 1, sizeof(buf), src);
     fclose(src);
-    if (n < 32)
+    if (!is_valid_profile_buf(buf, n))
         return;
 
     /* 内容未变则跳过写入，减少闪存擦写 */
@@ -1317,23 +1372,63 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
     static int s_init_call_seq = 0;
     int capture_stdio = (++s_init_call_seq == 1) ? 1 : 0;
 
-    /* 优先恢复本机离线授权缓存 */
+    /* 初始化期间临时屏蔽无 SA_RESTART 的 SIGUSR1：
+     * launcher/xwebd 会在开机阶段向 sair 发送 SIGUSR1 同步音量/息屏配置，
+     * 若打断 libsair_asr / libconfigpart 内部未处理 EINTR 的 open/ioctl/flock，会导致授权读取假失败。 */
+    sigset_t usr1_mask, old_sigmask;
+    sigemptyset(&usr1_mask);
+    sigaddset(&usr1_mask, SIGUSR1);
+    int sigmask_blocked = (pthread_sigmask(SIG_BLOCK, &usr1_mask, &old_sigmask) == 0);
+
+    /* 优先校验或恢复本机离线授权缓存 */
     wakeup_restore_profile_cache();
+    int had_preexisting_profile = (access(WAKEUP_PROFILE_TMP, F_OK) == 0);
 
     int used_stock_fallback = 0;
     mod->asr_handle = call_asr_init_with_diag(mod, &asr_cfg, "首次", capture_stdio);
-    if (!mod->asr_handle && access(WAKEUP_PROFILE_TMP, F_OK) == 0)
+    if (!mod->asr_handle && had_preexisting_profile && access(WAKEUP_PROFILE_TMP, F_OK) == 0)
     {
-        /* 若缓存恢复的 /tmp/saveprofile.txt 损坏或不匹配导致认证不过，
-         * 立即清除损坏缓存并让 libsair_asr.so 从 /dev/misc_info 重新签发（保留用户唤醒词） */
+        /* 若缓存恢复的 /tmp/saveprofile.txt 损坏或跨机不匹配导致 dds 认证不过，
+         * 立即清除旧缓存并让 libsair_asr.so 从 /dev/misc_info 重新签发（保留用户唤醒词） */
         PLOG_W("WAKEUP", "首次初始化失败且存在旧 saveprofile, 清理缓存后从硬件重新签发重试...");
         unlink(WAKEUP_PROFILE_TMP);
         unlink(WAKEUP_PROFILE_CACHE);
         mod->asr_handle = call_asr_init_with_diag(mod, &asr_cfg, "重签", capture_stdio);
     }
+    /* 若 /tmp/saveprofile.txt 仍未生成，说明 libsair_asr 在读取唤醒词之前就因 get_service_license("sbcAI")
+     * 返回非 0 提前退出（如冷启动瞬间 /dev/misc_info 短暂忙）。原地做 2 次短暂退避重试，绝不误删用户唤醒词。 */
+    for (int hw_try = 1; !mod->asr_handle && access(WAKEUP_PROFILE_TMP, F_OK) != 0 && hw_try <= 2; hw_try++)
+    {
+        usleep(150000);
+        char stage_tag[32];
+        snprintf(stage_tag, sizeof(stage_tag), "硬件重试%d", hw_try);
+        mod->asr_handle = call_asr_init_with_diag(mod, &asr_cfg, stage_tag, 0);
+    }
+    if (!mod->asr_handle && access(WAKEUP_PROFILE_TMP, F_OK) != 0)
+    {
+        typedef int (*read_flag_fn)(const char *, char *, int);
+        read_flag_fn fn_rf = (read_flag_fn)dlsym(RTLD_DEFAULT, "read_flag");
+        int rf_ret = -99, rf_err = 0;
+        if (fn_rf)
+        {
+            char probe_buf[512] = {0};
+            errno = 0;
+            rf_ret = fn_rf("sbcAI", probe_buf, (int)sizeof(probe_buf));
+            rf_err = errno;
+        }
+        PLOG_W("WAKEUP", "本机授权文件尚未就绪(misc_info sbcAI ret=%d errno=%d), 保留唤醒配置等待后台自愈补跑",
+               rf_ret, rf_err);
+        if (sigmask_blocked)
+            pthread_sigmask(SIG_SETMASK, &old_sigmask, NULL);
+        dlclose(mod->asr_lib);
+        mod->asr_lib = NULL;
+        return -1;
+    }
+
+    /* 仅当 /tmp/saveprofile.txt 已生成但引擎仍初始化失败时，才判定为唤醒词或资源配置异常并回退原厂 */
     if (!mod->asr_handle)
     {
-        PLOG_W("WAKEUP", "asr_engine_init 首次失败(main=[%s] thresh=[%s]), 自动回退原厂唤醒配置并重试...",
+        PLOG_W("WAKEUP", "asr_engine_init 首次失败(授权已就绪, main=[%s] thresh=[%s]), 自动回退原厂唤醒配置并重试...",
                g_main_wake_word, g_main_wake_thresh);
         wakeup_reset_to_stock();
         snprintf(g_main_wake_word, sizeof(g_main_wake_word), "zhi ban zhi ban");
@@ -1367,6 +1462,9 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
         used_stock_fallback = 1;
         mod->asr_handle = call_asr_init_with_diag(mod, &asr_cfg, "重试", capture_stdio);
     }
+    if (sigmask_blocked)
+        pthread_sigmask(SIG_SETMASK, &old_sigmask, NULL);
+
     if (!mod->asr_handle)
     {
         PLOG_E("WAKEUP", "asr_engine_init重试仍失败");
