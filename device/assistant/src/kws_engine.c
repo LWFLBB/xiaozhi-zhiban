@@ -75,18 +75,18 @@ struct kws_engine {
 
 static float hz_to_mel(float f)
 {
-    return 2595.0f * log10f(1.0f + f / 700.0f);
+    return (float)(2595.0 * log10(1.0 + (double)f / 700.0));
 }
 
 static float mel_to_hz(float m)
 {
-    return 700.0f * (powf(10.0f, m / 2595.0f) - 1.0f);
+    return (float)(700.0 * (pow(10.0, (double)m / 2595.0) - 1.0));
 }
 
 static void init_frontend_tables(kws_engine_t *eng)
 {
     for (int i = 0; i < KWS_WIN_LEN; i++) {
-        eng->hamming[i] = 0.54f - 0.46f * cosf((float)(2.0 * M_PI * i / (KWS_WIN_LEN - 1)));
+        eng->hamming[i] = (float)(0.54 - 0.46 * cos(2.0 * M_PI * (double)i / (double)(KWS_WIN_LEN - 1)));
     }
 
     /* Bit-reversal & twiddle factors for 512-pt radix-2 FFT */
@@ -111,7 +111,7 @@ static void init_frontend_tables(kws_engine_t *eng)
     int bins[KWS_N_MELS + 2];
     for (int i = 0; i < KWS_N_MELS + 2; i++) {
         float m = m_lo + (m_hi - m_lo) * (float)i / (float)(KWS_N_MELS + 1);
-        bins[i] = (int)floorf((float)(KWS_N_FFT + 1) * mel_to_hz(m) / (float)KWS_SR);
+        bins[i] = (int)floor((double)(KWS_N_FFT + 1) * (double)mel_to_hz(m) / (double)KWS_SR);
     }
     for (int m = 0; m < KWS_N_MELS; m++) {
         int b0 = bins[m], b1 = bins[m + 1], b2 = bins[m + 2];
@@ -176,7 +176,7 @@ static void compute_frame_log_mel(const kws_engine_t *eng, const float *frame400
             if (fb[k] > 0.0f) sum += power[k] * fb[k];
         }
         if (sum < 1e-6f) sum = 1e-6f;
-        out_mel[m] = logf(sum);
+        out_mel[m] = (float)log((double)sum);
     }
 }
 
@@ -306,7 +306,7 @@ static float run_network(kws_engine_t *eng)
     float diff = l0 - l1;
     if (diff > 40.0f) return 0.0f;
     if (diff < -40.0f) return 1.0f;
-    return 1.0f / (1.0f + expf(diff));
+    return (float)(1.0 / (1.0 + exp((double)diff)));
 }
 
 static float run_ring_inference(kws_engine_t *eng)
@@ -329,7 +329,7 @@ static float run_ring_inference(kws_engine_t *eng)
         float d = eng->feat_in[i] - mu;
         var_sum += (double)(d * d);
     }
-    float inv_sd = 1.0f / sqrtf((float)(var_sum / (double)total) + 1e-5f);
+    float inv_sd = (float)(1.0 / sqrt(var_sum / (double)total + 1e-5));
     for (int i = 0; i < total; i++) {
         eng->feat_in[i] = (eng->feat_in[i] - mu) * inv_sd;
     }
