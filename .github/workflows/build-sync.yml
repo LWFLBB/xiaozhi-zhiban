@@ -6,8 +6,7 @@ name: build-and-sync
 # (GITHUB_TOKEN 触发的 push 本就不会触发新 run, 双保险)。
 on:
   push:
-    # test/** 分支: 构建 ASR_AUTH_HOOK=1 的测试版(钩子绕过离线唤醒鉴权), 产物只回写到该测试分支,
-    # 不同步 main / Gitee。develop: 正式构建, 不含钩子。
+    # test/** 分支: 实验性构建(产物只回写到该测试分支, 不同步 main / Gitee)。
     branches: [develop, 'test/**']
   workflow_dispatch:
 
@@ -49,9 +48,6 @@ jobs:
           bash ./relocate-sdk.sh
 
       - name: 编译 assistant (sair)
-        env:
-          # 仅 test/** 分支开启鉴权钩子测试开关
-          ASR_AUTH_HOOK: ${{ (startsWith(github.ref, 'refs/heads/test/') && '1') || '0' }}
         run: bash device/assistant/build.sh
 
       - name: 编译 xwebd 与插件
