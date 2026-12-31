@@ -6,14 +6,16 @@ name: build-and-sync
 # (GITHUB_TOKEN 触发的 push 本就不会触发新 run, 双保险)。
 on:
   push:
-    branches: [develop]
+    # test/** 分支: 构建 ASR_AUTH_HOOK=1 的测试版(钩子绕过离线唤醒鉴权), 产物只回写到该测试分支,
+    # 不同步 main / Gitee。develop: 正式构建, 不含钩子。
+    branches: [develop, 'test/**']
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-and-sync-develop
+  group: build-and-sync-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -22,10 +24,11 @@ jobs:
     steps:
       # 硬编码检出 develop: workflow_dispatch 按钮(在默认分支 main 上)触发时
       # 也一律构建 develop 源, 与 push 触发行为完全一致
-      - name: 检出 develop
+      - name: 检出源码分支
         uses: actions/checkout@v4
         with:
-          ref: develop
+          # push 事件检出触发分支(develop 或 test/**); 手动触发固定构建 develop
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'develop' || github.ref }}
           fetch-depth: 0
 
       - name: 缓存交叉工具链
@@ -46,6 +49,9 @@ jobs:
           bash ./relocate-sdk.sh
 
       - name: 编译 assistant (sair)
+        env:
+          # 仅 test/** 分支开启鉴权钩子测试开关
+          ASR_AUTH_HOOK: ${{ (startsWith(github.ref, 'refs/heads/test/') && '1') || '0' }}
         run: bash device/assistant/build.sh
 
       - name: 编译 xwebd 与插件
@@ -81,6 +87,7 @@ jobs:
           echo "DEVELOP_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
 
       - name: 检出 main 到子目录
+        if: github.ref == 'refs/heads/develop'
         uses: actions/checkout@v4
         with:
           ref: main
@@ -88,6 +95,7 @@ jobs:
           fetch-depth: 0
 
       - name: 同步 panel 与编译产物到 main
+        if: github.ref == 'refs/heads/develop'
         run: |
           rsync -a --delete panel/ main-sync/panel/
           cp -f device/assistant/build/sair main-sync/device/assistant/prebuilt/sair
@@ -101,6 +109,7 @@ jobs:
           cp -f .github/workflows/build-sync.yml main-sync/.github/workflows/build-sync.yml
 
       - name: 提交并推送 main
+        if: github.ref == 'refs/heads/develop'
         run: |
           cd main-sync
           git config user.name "github-actions[bot]"

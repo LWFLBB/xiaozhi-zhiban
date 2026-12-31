@@ -124,6 +124,17 @@ $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/display_ctrl.c" -o "$BUILD_DIR/display_c
 echo "[19e] Compiling study_module.o"
 $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/study_module.c" -o "$BUILD_DIR/study_module.o"
 
+# 【测试开关, 默认关闭】ASR_AUTH_HOOK=1 时编入离线唤醒鉴权钩子(src/asr_auth_hook.c)。
+# 正式固件不得设置该环境变量; CI 仅对 test/** 分支自动开启。
+AUTH_HOOK_OBJ=""
+if [ "${ASR_AUTH_HOOK:-0}" = "1" ]; then
+    echo "[19f] Compiling asr_auth_hook.o (ASR AUTH HOOK ENABLED - TEST BUILD ONLY)"
+    $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/asr_auth_hook.c" -o "$BUILD_DIR/asr_auth_hook.o"
+    AUTH_HOOK_OBJ="$BUILD_DIR/asr_auth_hook.o"
+else
+    echo "[19f] ASR_AUTH_HOOK not set - auth hook disabled (default)"
+fi
+
 echo "Linking sair"
 $CC --sysroot=$SYSROOT \
     -mcpu=cortex-a5 \
@@ -155,6 +166,7 @@ $CC --sysroot=$SYSROOT \
     $BUILD_DIR/use_limit.o \
     $BUILD_DIR/display_ctrl.o \
     $BUILD_DIR/study_module.o \
+    $AUTH_HOOK_OBJ \
     -L$STUB_DIR \
     -L$LIB_DIR \
     -L$SYSROOT/usr/lib \
