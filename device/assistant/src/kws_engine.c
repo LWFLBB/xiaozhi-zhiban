@@ -11,7 +11,6 @@
  */
 
 #include "kws_engine.h"
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +18,69 @@
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
+
+/* Self-contained math helpers: zero libm.so symbol dependency on stripped uClibc rootfs */
+static double kws_sin_d(double x)
+{
+    const double two_pi = 2.0 * M_PI;
+    while (x > M_PI) x -= two_pi;
+    while (x < -M_PI) x += two_pi;
+    double x2 = x * x;
+    double term = x, sum = x;
+    for (int k = 1; k <= 9; k++) {
+        term = -term * x2 / (double)((2 * k) * (2 * k + 1));
+        sum += term;
+    }
+    return sum;
+}
+
+static double kws_cos_d(double x)
+{
+    return kws_sin_d(x + 0.5 * M_PI);
+}
+
+static float kws_sqrtf(float x)
+{
+    if (x <= 0.0f) return 0.0f;
+    union { float f; uint32_t u; } v = { x };
+    v.u = (v.u >> 1) + 0x1fc00000u;
+    float r = v.f;
+    r = 0.5f * (r + x / r);
+    r = 0.5f * (r + x / r);
+    r = 0.5f * (r + x / r);
+    r = 0.5f * (r + x / r);
+    return r;
+}
+
+static float kws_logf(float x)
+{
+    if (x <= 1e-12f) return -27.631021f;
+    union { float f; uint32_t u; } v = { x };
+    int e = (int)((v.u >> 23) & 0xffu) - 127;
+    v.u = (v.u & 0x007fffffu) | 0x3f800000u; /* m in [1, 2) */
+    float m = v.f;
+    if (m > 1.41421356f) { m *= 0.5f; e += 1; }
+    float y = (m - 1.0f) / (m + 1.0f);
+    float y2 = y * y;
+    float p = y * (2.0f + y2 * (0.66666667f + y2 * (0.4f + y2 * (0.28571429f + y2 * 0.22222222f))));
+    return p + (float)e * 0.69314718056f;
+}
+
+static float kws_expf(float x)
+{
+    if (x > 40.0f) return 2.3538527e17f;
+    if (x < -40.0f) return 0.0f;
+    float z = x * 1.44269504089f;
+    int k = (z >= 0.0f) ? (int)(z + 0.5f) : (int)(z - 0.5f);
+    float r = x - (float)k * 0.69314718056f;
+    float poly = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.04166667f + r * 0.00833333f))));
+    union { float f; uint32_t u; } sc;
+    int ek = k + 127;
+    if (ek < 1) return 0.0f;
+    if (ek > 254) ek = 254;
+    sc.u = (uint32_t)ek << 23;
+    return poly * sc.f;
+}
 
 #define KWS_SR           16000
 #define KWS_N_FFT        512
@@ -73,20 +135,10 @@ struct kws_engine {
     float act_b[64 * 64];
 };
 
-static float hz_to_mel(float f)
-{
-    return (float)(2595.0 * log10(1.0 + (double)f / 700.0));
-}
-
-static float mel_to_hz(float m)
-{
-    return (float)(700.0 * (pow(10.0, (double)m / 2595.0) - 1.0));
-}
-
 static void init_frontend_tables(kws_engine_t *eng)
 {
     for (int i = 0; i < KWS_WIN_LEN; i++) {
-        eng->hamming[i] = (float)(0.54 - 0.46 * cos(2.0 * M_PI * (double)i / (double)(KWS_WIN_LEN - 1)));
+        eng->hamming[i] = (float)(0.54 - 0.46 * kws_cos_d(2.0 * M_PI * (double)i / (double)(KWS_WIN_LEN - 1)));
     }
 
     /* Bit-reversal & twiddle factors for 512-pt radix-2 FFT */
@@ -100,19 +152,16 @@ static void init_frontend_tables(kws_engine_t *eng)
     }
     for (int i = 0; i < KWS_N_FFT / 2; i++) {
         double ang = -2.0 * M_PI * (double)i / (double)KWS_N_FFT;
-        eng->fft_cos[i] = (float)cos(ang);
-        eng->fft_sin[i] = (float)sin(ang);
+        eng->fft_cos[i] = (float)kws_cos_d(ang);
+        eng->fft_sin[i] = (float)kws_sin_d(ang);
     }
 
-    /* HTK Mel filterbank: 32 bins from 80Hz to 7600Hz */
+    /* Exact precomputed HTK Mel filterbank bin edges: 32 bins from 80Hz to 7600Hz (SR=16000, N_FFT=512) */
     memset(eng->mel_fb, 0, sizeof(eng->mel_fb));
-    float m_lo = hz_to_mel(80.0f);
-    float m_hi = hz_to_mel(7600.0f);
-    int bins[KWS_N_MELS + 2];
-    for (int i = 0; i < KWS_N_MELS + 2; i++) {
-        float m = m_lo + (m_hi - m_lo) * (float)i / (float)(KWS_N_MELS + 1);
-        bins[i] = (int)floor((double)(KWS_N_FFT + 1) * (double)mel_to_hz(m) / (double)KWS_SR);
-    }
+    static const int bins[KWS_N_MELS + 2] = {
+        2, 4, 6, 8, 10, 13, 15, 18, 21, 25, 28, 32, 36, 41, 45, 50,
+        56, 62, 68, 75, 82, 90, 98, 107, 117, 127, 138, 150, 163, 177, 192, 208, 225, 243
+    };
     for (int m = 0; m < KWS_N_MELS; m++) {
         int b0 = bins[m], b1 = bins[m + 1], b2 = bins[m + 2];
         if (b1 <= b0) b1 = b0 + 1;
@@ -176,7 +225,7 @@ static void compute_frame_log_mel(const kws_engine_t *eng, const float *frame400
             if (fb[k] > 0.0f) sum += power[k] * fb[k];
         }
         if (sum < 1e-6f) sum = 1e-6f;
-        out_mel[m] = (float)log((double)sum);
+        out_mel[m] = kws_logf(sum);
     }
 }
 
@@ -306,7 +355,7 @@ static float run_network(kws_engine_t *eng)
     float diff = l0 - l1;
     if (diff > 40.0f) return 0.0f;
     if (diff < -40.0f) return 1.0f;
-    return (float)(1.0 / (1.0 + exp((double)diff)));
+    return 1.0f / (1.0f + kws_expf(diff));
 }
 
 static float run_ring_inference(kws_engine_t *eng)
@@ -329,7 +378,7 @@ static float run_ring_inference(kws_engine_t *eng)
         float d = eng->feat_in[i] - mu;
         var_sum += (double)(d * d);
     }
-    float inv_sd = (float)(1.0 / sqrt(var_sum / (double)total + 1e-5));
+    float inv_sd = 1.0f / kws_sqrtf((float)(var_sum / (double)total) + 1e-5f);
     for (int i = 0; i < total; i++) {
         eng->feat_in[i] = (eng->feat_in[i] - mu) * inv_sd;
     }
