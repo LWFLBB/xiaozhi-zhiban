@@ -125,9 +125,12 @@ $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/study_module.c" -o "$BUILD_DIR/study_mod
 # (未激活主板也能用原厂引擎与自定义唤醒词)。需要回到依赖真实授权的旧行为时设 ASR_AUTH_HOOK=0。
 AUTH_HOOK_OBJ=""
 if [ "${ASR_AUTH_HOOK:-1}" = "1" ]; then
-    echo "[19f] Compiling asr_auth_hook.o (ASR AUTH HOOK ENABLED - TEST BUILD ONLY)"
+    echo "[19f] Compiling asr_auth_hook.o"
     $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/asr_auth_hook.c" -o "$BUILD_DIR/asr_auth_hook.o"
     AUTH_HOOK_OBJ="$BUILD_DIR/asr_auth_hook.o"
+    # wakeup_module.c 在该开关下为引擎写入占位 /tmp/saveprofile.txt, 需带宏重编译
+    COMMON_CFLAGS="$COMMON_CFLAGS -DASR_AUTH_HOOK"
+    $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/wakeup_module.c" -o "$BUILD_DIR/wakeup_module.o"
 else
     echo "[19f] ASR_AUTH_HOOK=0 - auth hook disabled"
 fi

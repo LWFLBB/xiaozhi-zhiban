@@ -1400,6 +1400,27 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
 
     /* 优先校验或恢复本机离线授权缓存 */
     wakeup_restore_profile_cache();
+#ifdef ASR_AUTH_HOOK
+    /* 鉴权钩子构建(默认开启): libsair_asr 只要发现 /tmp/saveprofile.txt 存在就跳过
+     * get_service_license 分支(反汇编确认该分支入参为空、在本机固件上不可用), 直接
+     * duilite_library_load(鉴权由 asr_auth_hook.c 的 dds_* 钩子放行)。
+     * 本机没有缓存时写入占位 profile(256 个可打印字符, 与原厂格式等长), 让引擎按已授权路径初始化。 */
+    if (access(WAKEUP_PROFILE_TMP, F_OK) != 0)
+    {
+        char placeholder[257];
+        for (int i = 0; i < 256; i++)
+            placeholder[i] = (char)('A' + (i * 7) % 26);
+        placeholder[256] = '\0';
+        FILE *pf = fopen(WAKEUP_PROFILE_TMP, "wb");
+        if (pf)
+        {
+            fwrite(placeholder, 1, 256, pf);
+            fclose(pf);
+            chmod(WAKEUP_PROFILE_TMP, 0666);
+            PLOG_W("WAKEUP", "鉴权钩子: 已写入占位 %s 供引擎走已授权路径", WAKEUP_PROFILE_TMP);
+        }
+    }
+#endif
     int had_preexisting_profile = (access(WAKEUP_PROFILE_TMP, F_OK) == 0);
 
     int used_stock_fallback = 0;
