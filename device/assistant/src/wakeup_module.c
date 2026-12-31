@@ -1075,6 +1075,10 @@ static void wakeup_audio_callback(const int16_t *data, int len, void *user_data)
 /* 记录最近一次 call_asr_init_with_diag 捕获到的诊断是否命中授权/profile 错误：
  * -1=未捕获(未知), 0=已捕获但非授权错误(例如唤醒词/资源异常), 1=明确命中授权/profile 错误 */
 static int g_asr_last_auth_fail = -1;
+/* 授权/profile 预存在但初始化失败且原因未知(diag=-1)的连续次数, 成功后清零, >=3 才清理缓存 */
+static int g_profile_unknown_fail_streak = 0;
+/* read_flag("sbcAI") 明确返回失败的连续次数(排除 EBUSY/EAGAIN 等瞬时忙), 用于开源 KWS 防误降级 */
+static int g_sbc_missing_streak = 0;
 
 /* 捕获 libsair_asr.so 在 asr_engine_init 期间输出到 stdout/stderr 的诊断日志，
  * 仅在单线程冷启动阶段启用 dup2，后台多线程补跑时传 capture_stdio=0 严防 stdio 竞态 */
@@ -1441,15 +1445,39 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
 
     int used_stock_fallback = 0;
     mod->asr_handle = call_asr_init_with_diag(mod, &asr_cfg, "首次", capture_stdio);
-    if (!mod->asr_handle && had_preexisting_profile && access(WAKEUP_PROFILE_TMP, F_OK) == 0 &&
-        g_asr_last_auth_fail != 0)
+    if (!mod->asr_handle && had_preexisting_profile && access(WAKEUP_PROFILE_TMP, F_OK) == 0)
     {
-        /* 若缓存恢复的 /tmp/saveprofile.txt 损坏或跨机不匹配导致 dds 认证不过，
-         * 立即清除旧缓存并让 libsair_asr.so 从 /dev/misc_info 重新签发（保留用户唤醒词） */
-        PLOG_W("WAKEUP", "首次初始化失败且存在旧 saveprofile, 清理缓存后从硬件重新签发重试...");
-        unlink(WAKEUP_PROFILE_TMP);
-        unlink(WAKEUP_PROFILE_CACHE);
-        mod->asr_handle = call_asr_init_with_diag(mod, &asr_cfg, "重签", capture_stdio);
+        /* 仅当诊断明确命中授权/profile 错误(==1)才立即清理缓存重签。
+         * 后台补跑时 capture_stdio=0, g_asr_last_auth_fail 恒为 -1(未知), 此前用 "!= 0"
+         * 判定会把非授权失败(如 misc_info 瞬时忙)也当成授权损坏, 误删本机有效授权缓存,
+         * 并进而削弱下方的开源 KWS 防误降级门槛。未知原因改为连续 3 次失败后才清理。 */
+        int clear_profile;
+        if (g_asr_last_auth_fail == 1)
+        {
+            clear_profile = 1;
+            g_profile_unknown_fail_streak = 0;
+        }
+        else if (g_asr_last_auth_fail < 0)
+        {
+            g_profile_unknown_fail_streak++;
+            clear_profile = (g_profile_unknown_fail_streak >= 3);
+        }
+        else
+        {
+            clear_profile = 0;
+            g_profile_unknown_fail_streak = 0;
+        }
+        if (clear_profile)
+        {
+            /* 若缓存恢复的 /tmp/saveprofile.txt 损坏或跨机不匹配导致 dds 认证不过，
+             * 立即清除旧缓存并让 libsair_asr.so 从 /dev/misc_info 重新签发（保留用户唤醒词） */
+            PLOG_W("WAKEUP", "初始化连续失败且存在旧 saveprofile(auth_diag=%d, streak=%d), 清理缓存后从硬件重新签发重试...",
+                   g_asr_last_auth_fail, g_profile_unknown_fail_streak);
+            g_profile_unknown_fail_streak = 0;
+            unlink(WAKEUP_PROFILE_TMP);
+            unlink(WAKEUP_PROFILE_CACHE);
+            mod->asr_handle = call_asr_init_with_diag(mod, &asr_cfg, "重签", capture_stdio);
+        }
     }
     /* 若 /tmp/saveprofile.txt 仍未生成，说明 libsair_asr 在读取唤醒词之前就因 get_service_license("sbcAI")
      * 返回非 0 提前退出（如冷启动瞬间 /dev/misc_info 短暂忙）。原地做 2 次短暂退避重试，绝不误删用户唤醒词。 */
@@ -1474,15 +1502,25 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
         }
         PLOG_W("WAKEUP", "本机授权文件尚未就绪(misc_info sbcAI ret=%d errno=%d), 保留唤醒配置等待后台自愈补跑",
                rf_ret, rf_err);
+        /* sbcAI 缺失连续计数: 仅当符号存在、返回失败、且 errno 不是瞬时忙类错误(EBUSY/EAGAIN/EINTR)时累加,
+         * 其余情况(探测成功 / 符号缺失 / 设备忙)一律清零 */
+        if (fn_rf && rf_ret < 0 && rf_err != EBUSY && rf_err != EAGAIN && rf_err != EINTR)
+            g_sbc_missing_streak++;
+        else
+            g_sbc_missing_streak = 0;
         if (sigmask_blocked)
             pthread_sigmask(SIG_SETMASK, &old_sigmask, NULL);
         dlclose(mod->asr_lib);
         mod->asr_lib = NULL;
 
-        /* 严格防误降级保护：仅当开机 3 秒后的后台补跑(s_init_call_seq >= 2)且成功调用 read_flag 确认
-         * /dev/misc_info 缺失 sbcAI(fn_rf && rf_ret < 0) 且本机从未有过有效 .saveprofile.cache 时，
-         * 才判定为未激活主板并切换内置纯C开源唤醒引擎，彻底杜绝正常已激活老机器因冷启动瞬时忙或符号缺失被误降级。 */
-        if (fn_rf && rf_ret < 0 && s_init_call_seq >= 2 && access(WAKEUP_PROFILE_CACHE, F_OK) != 0)
+        /* 严格防误降级保护(三重条件同时满足才切内置开源唤醒引擎):
+         *  1) 开机 3 秒后的后台补跑(s_init_call_seq >= 3, 即至少两次补跑之后, 距开机 >= 6s)
+         *  2) read_flag 连续 2 次明确确认 /dev/misc_info 缺失 sbcAI(且 errno 非瞬时忙)
+         *  3) 本机从未有过有效 .saveprofile.cache
+         * 彻底杜绝正常已激活主板因冷启动 misc_info 连续瞬时忙或符号缺失被误降级
+         * (误降级后不再回头加载 libsair_asr, 用户自定义唤醒词将永久失效)。 */
+        if (fn_rf && g_sbc_missing_streak >= 2 && s_init_call_seq >= 3 &&
+            access(WAKEUP_PROFILE_CACHE, F_OK) != 0)
         {
             kws_engine_t *kws = kws_engine_create("/mnt/udisk/kws_nihaoxiaozhi.bin");
             if (!kws)
@@ -1554,6 +1592,8 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
         return -1;
     }
 
+    g_profile_unknown_fail_streak = 0;
+    g_sbc_missing_streak = 0;
     wakeup_save_profile_cache();
     if (used_stock_fallback)
     {

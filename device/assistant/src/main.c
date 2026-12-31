@@ -60,6 +60,7 @@
 #include "mcp_handler.h"
 #include "api_server.h"
 extern void platform_radio_stop(void);
+extern void platform_music_stop(void);
 #include "app_context.h"
 
 /* 解决某些工具链缺少 __nan 链接符号的问题 */
@@ -961,8 +962,9 @@ static void on_wakeup_event(int wakeup_type, void *user_data)
     }
 
     PLOG_I("WAKEUP", "检测到唤醒! type=%d", wakeup_type);
-    platform_music_stop();
-    platform_radio_stop();
+    /* 本回调运行在录音线程(SCHED_RR)上, 只允许做置标志 + 通知:
+     * 音乐/电台停止(需等电台拉流线程释放 g_radio_mutex)统一放到主线程
+     * process_pending_wakeup 中执行, 否则会阻塞录音线程, 延迟甚至卡死本次唤醒。 */
     app->pending_wakeup = 1;
     app->pending_wakeup_type = wakeup_type;
 
@@ -1068,6 +1070,43 @@ static void *recorder_thread_func(void *arg)
 
     PLOG_I("REC", "录音器已停止");
     return NULL;
+}
+
+/**
+ * @brief 拉起录音线程（开机与主循环自愈共用）
+ *        若旧线程句柄仍有效则先 join 回收，避免线程资源泄漏。
+ *        录音线程是离线唤醒的唯一音频来源：audio_recorder_open/start 失败后线程退出，
+ *        若不重拉则语音唤醒永久失效，因此主循环会周期调用本函数自愈。
+ * @param app 应用上下文指针
+ * @return 0=成功，-1=pthread_create 失败
+ */
+static int recorder_thread_launch(app_context_t *app)
+{
+    if (app->recorder_thread_valid)
+    {
+        pthread_join(app->recorder_thread, NULL);
+        app->recorder_thread_valid = 0;
+    }
+    app->recorder_running = 1;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64 * 1024);
+    int rc = pthread_create(&app->recorder_thread, &attr, recorder_thread_func, app);
+    pthread_attr_destroy(&attr);
+    if (rc != 0)
+    {
+        app->recorder_running = 0;
+        PLOG_E("REC", "录音线程创建失败 rc=%d", rc);
+        return -1;
+    }
+    app->recorder_thread_valid = 1;
+    struct sched_param sp;
+    sp.sched_priority = 12;
+    if (pthread_setschedparam(app->recorder_thread, SCHED_RR, &sp) == 0)
+        PLOG_I("REC", "录音线程已设置 SCHED_RR 优先级 12");
+    else
+        PLOG_W("REC", "录音线程设置调度策略失败");
+    return 0;
 }
 
 /**
@@ -2700,6 +2739,11 @@ static void process_pending_wakeup(app_context_t *app)
     }
     app->pending_wakeup = 0;
 
+    /* 语音唤醒的 音乐/电台 停止统一在主线程执行(原先在录音线程的 on_wakeup_event 内,
+     * platform_radio_stop 要等电台线程释放互斥锁, 会阻塞录音线程) */
+    platform_music_stop();
+    platform_radio_stop();
+
     xiaozhi_state_t state = state_machine_get_state(&app->sm);
     PLOG_I("WAKEUP", "在 %s 状态处理唤醒, type=%d",
            state_machine_get_state_name(state), app->pending_wakeup_type);
@@ -3521,21 +3565,14 @@ int main(int argc, char *argv[])
     PLOG_I("INIT", "主循环将使用poll超时驱动定时检查");
 
     app->recorder_running = 1;
+    if (recorder_thread_launch(app) == 0)
     {
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setstacksize(&attr, 64 * 1024);
-        pthread_create(&app->recorder_thread, &attr, recorder_thread_func, app);
-        pthread_attr_destroy(&attr);
-        {
-            struct sched_param sp;
-            sp.sched_priority = 12;
-            if (pthread_setschedparam(app->recorder_thread, SCHED_RR, &sp) == 0)
-                PLOG_I("INIT", "录音线程已设置 SCHED_RR 优先级 12");
-            else
-                PLOG_W("INIT", "录音线程设置调度策略失败");
-        }
         PLOG_I("INIT", "音频录音线程已启动 (64KB栈)");
+    }
+    else
+    {
+        /* 创建失败不中断开机: 主循环录音自愈块会按 5s 退避持续重拉 */
+        PLOG_W("INIT", "音频录音线程启动失败, 将由主循环自愈重试");
     }
 
     /* 启动OTA线程 */
@@ -3779,7 +3816,7 @@ int main(int argc, char *argv[])
             else
             {
                 app->pending_api_wakeup = 0;
-                /* 学习投屏/工作台唤醒前先停音乐，与语音唤醒(on_wakeup_event)一致，避免双声叠播 */
+                /* 学习投屏/工作台唤醒前先停音乐，与语音唤醒(process_pending_wakeup)一致，避免双声叠播 */
                 platform_music_stop();
                 platform_radio_stop();
                 FILE *pf = fopen("/tmp/study_prompt.txt", "r");
@@ -3929,7 +3966,10 @@ int main(int argc, char *argv[])
                 if (!app->wakeup_cooldown_done)
                 {
                     uint64_t idle_elapsed = get_time_ms() - app->state_enter_time_ms;
-                    if (idle_elapsed >= 1500)
+                    /* asr_engine_start 失败后按 3s 退避重试, 避免 cooldown_done=1 && started=0
+                     * 的死锁态(此前该态下 Idle 永远不会再调用 wakeup_start, 语音唤醒永久失效) */
+                    uint64_t since_retry = get_time_ms() - app->wakeup_start_retry_ms;
+                    if (idle_elapsed >= 1500 && since_retry >= 3000)
                     {
                         app->wakeup_cooldown_done = 1;
                         if (!app->wakeup.started)
@@ -3937,8 +3977,16 @@ int main(int argc, char *argv[])
                             PLOG_I("STATE", "唤醒冷却完成 (%llums, state=%s), 启动唤醒检测",
                                    (unsigned long long)idle_elapsed,
                                    state_machine_get_state_name(cur_state));
-                            wakeup_start(&app->wakeup);
-                            app->wakeup_start_time_ms = get_time_ms();
+                            if (wakeup_start(&app->wakeup) != 0)
+                            {
+                                PLOG_E("STATE", "wakeup_start 失败, 3s 后重试");
+                                app->wakeup_cooldown_done = 0;
+                                app->wakeup_start_retry_ms = get_time_ms();
+                            }
+                            else
+                            {
+                                app->wakeup_start_time_ms = get_time_ms();
+                            }
                         }
                         if (app->pending_wakeup)
                         {
@@ -3971,6 +4019,23 @@ int main(int argc, char *argv[])
                 last_slow_check_ms = now_ms;
                 api_server_check_commands();
                 use_limit_tick(); /* 空闲态跨日解锁(达限锁自锁事故 2026-10-09) */
+
+                /* 录音线程自愈: audio_recorder_open/start 失败会让线程直接退出,
+                 * 之后没有任何音频进入唤醒引擎(语音唤醒永久失效, 看门狗不会重启)。
+                 * 这里按 5s 退避持续重拉, 与 wakeup_init 的后台补跑对等。 */
+                if (g_running && app->recorder_initialized && !app->recorder_running)
+                {
+                    static uint64_t s_rec_restart_ms = 0;
+                    static int s_rec_restart_cnt = 0;
+                    if (now_ms - s_rec_restart_ms >= 5000)
+                    {
+                        s_rec_restart_ms = now_ms;
+                        s_rec_restart_cnt++;
+                        PLOG_W("REC", "录音线程未运行, 自愈重启 (第 %d 次)...", s_rec_restart_cnt);
+                        if (recorder_thread_launch(app) == 0)
+                            PLOG_I("REC", "录音线程自愈重启成功");
+                    }
+                }
 
                 struct stat trigger_st;
                 if (stat("/tmp/xiaozhi_wakeup_trigger", &trigger_st) == 0)
@@ -4028,7 +4093,8 @@ int main(int argc, char *argv[])
 
     /* 等待录音线程结束 */
     app->recorder_running = 0;
-    pthread_join(app->recorder_thread, NULL);
+    if (app->recorder_thread_valid)
+        pthread_join(app->recorder_thread, NULL);
 
     /* 清理所有模块资源 */
     wake_reply_stop_and_join(app);

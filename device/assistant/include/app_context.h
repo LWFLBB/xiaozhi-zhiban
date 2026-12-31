@@ -33,6 +33,7 @@ typedef struct app_context_t {
 
     void* recorder_handle;
     int recorder_running;
+    int recorder_thread_valid;      /* recorder_thread 句柄是否有效(创建成功), join 前必须检查 */
     pthread_t recorder_thread;
 
     pthread_t ota_thread;
@@ -59,6 +60,7 @@ typedef struct app_context_t {
     uint64_t last_cleaning_end_time_ms;
     uint64_t last_wakeup_ms;
     uint64_t wakeup_start_time_ms;
+    uint64_t wakeup_start_retry_ms; /* wakeup_start 失败后的退避计时起点 */
     uint64_t last_wifi_check_ms;
     uint64_t boot_time_ms;
 
