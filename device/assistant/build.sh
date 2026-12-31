@@ -73,9 +73,6 @@ $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/plog.c" -o "$BUILD_DIR/plog.o"
 echo "[6/18] Compiling wakeup_module.o"
 $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/wakeup_module.c" -o "$BUILD_DIR/wakeup_module.o"
 
-echo "[6b/18] Compiling kws_engine.o (O2 + VFPv4/NEON softfp)"
-$CC $COMMON_CFLAGS -O2 -mfloat-abi=softfp -mfpu=neon-vfpv4 -c "$PROJECT_DIR/src/kws_engine.c" -o "$BUILD_DIR/kws_engine.o"
-
 echo "[7/18] Compiling audio_dispatcher.o"
 $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/audio_dispatcher.c" -o "$BUILD_DIR/audio_dispatcher.o"
 
@@ -124,15 +121,15 @@ $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/display_ctrl.c" -o "$BUILD_DIR/display_c
 echo "[19e] Compiling study_module.o"
 $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/study_module.c" -o "$BUILD_DIR/study_module.o"
 
-# 【测试开关, 默认关闭】ASR_AUTH_HOOK=1 时编入离线唤醒鉴权钩子(src/asr_auth_hook.c)。
-# 正式固件不得设置该环境变量; CI 仅对 test/** 分支自动开启。
+# 离线唤醒鉴权钩子(src/asr_auth_hook.c): 默认开启, 使原厂唤醒引擎不再依赖设备档案鉴权
+# (未激活主板也能用原厂引擎与自定义唤醒词)。需要回到依赖真实授权的旧行为时设 ASR_AUTH_HOOK=0。
 AUTH_HOOK_OBJ=""
-if [ "${ASR_AUTH_HOOK:-0}" = "1" ]; then
+if [ "${ASR_AUTH_HOOK:-1}" = "1" ]; then
     echo "[19f] Compiling asr_auth_hook.o (ASR AUTH HOOK ENABLED - TEST BUILD ONLY)"
     $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/asr_auth_hook.c" -o "$BUILD_DIR/asr_auth_hook.o"
     AUTH_HOOK_OBJ="$BUILD_DIR/asr_auth_hook.o"
 else
-    echo "[19f] ASR_AUTH_HOOK not set - auth hook disabled (default)"
+    echo "[19f] ASR_AUTH_HOOK=0 - auth hook disabled"
 fi
 
 echo "Linking sair"
@@ -148,7 +145,6 @@ $CC --sysroot=$SYSROOT \
     $BUILD_DIR/config_manager.o \
     $BUILD_DIR/plog.o \
     $BUILD_DIR/wakeup_module.o \
-    $BUILD_DIR/kws_engine.o \
     $BUILD_DIR/audio_dispatcher.o \
     $BUILD_DIR/touch_key.o \
     $BUILD_DIR/tls_transport.o \

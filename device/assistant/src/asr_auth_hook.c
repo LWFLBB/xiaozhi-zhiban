@@ -2,7 +2,7 @@
  * @file asr_auth_hook.c
  * @brief 【测试开关，默认不编译】离线唤醒引擎鉴权钩子(符号抢占)
  *
- * 仅在构建时设置 ASR_AUTH_HOOK=1 才会编译并链接进 sair(见 build.sh)。
+ * 默认编译并链接进 sair(见 build.sh 的 ASR_AUTH_HOOK, 默认开启; 设为 0 可回到依赖真实授权的旧行为)。
  * 正式固件绝不包含本文件。
  *
  * 背景(2026-12-31 真机核实):

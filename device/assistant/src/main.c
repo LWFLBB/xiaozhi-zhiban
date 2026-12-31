@@ -3204,10 +3204,6 @@ int main(int argc, char *argv[])
         return (rrc < 0) ? 1 : 0;
     }
     /* 命令行工具：离线评测内置纯C开源唤醒引擎（实测 ARM Cortex-A5 耗时、RTF 与命中率） */
-    if (argc >= 3 && strcmp(argv[1], "--test-kws") == 0)
-    {
-        return wakeup_run_kws_selftest(argc - 2, argv + 2);
-    }
 
     plog_init(PLOG_PATH);
     plog_set_level(PLOG_LEVEL_INFO);
