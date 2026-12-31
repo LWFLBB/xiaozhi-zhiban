@@ -178,6 +178,33 @@ sair_alive() {
         rm -f /var/upgrade/.boot_nosair_count /var/upgrade/.ota_pending 2>/dev/null
         touch "$ALIVE_MARKER"
         sync
+        # 健康启动后常驻守护 /var/upgrade 下的 sair 与 launcher：意外退出时自动拉起
+        # （不干扰关机/重启；两者各自单次开机最多 10 次）。
+        # sair 是语音唤醒/面板/会话的唯一宿主，manager 不会重拉它：此前只守护 launcher，
+        # sair 崩溃或被杀后设备直到手动重启都没有语音唤醒。
+        # 启动环境与 manager 原生拉起方式一致（PATH 含 /var/upgrade、LD_LIBRARY_PATH、PWD=/）。
+        sair_respawns=0
+        launcher_respawns=0
+        while :; do
+            sleep 8
+            [ -f "$GRACEFUL_MARKER" ] && break
+            if [ -x /var/upgrade/sair ] && [ "$sair_respawns" -lt 10 ] && ! sair_alive; then
+                sair_respawns=$((sair_respawns + 1))
+                echo "sair respawn #$sair_respawns" >> /tmp/sair_respawn.log
+                log_msg "sair exited unexpectedly, respawning (#$sair_respawns)"
+                ( cd / && LD_LIBRARY_PATH=/var/upgrade: PATH=/var/upgrade:/sbin:/usr/sbin:/bin:/usr/bin exec /var/upgrade/sair </dev/null >/dev/null 2>&1 ) &
+                sleep 5
+            fi
+            if [ -x /var/upgrade/launcher ] && [ "$launcher_respawns" -lt 10 ]; then
+                if ! pidof launcher >/dev/null 2>&1 && ! ps 2>/dev/null | grep -q '[/]var/upgrade/launcher'; then
+                    launcher_respawns=$((launcher_respawns + 1))
+                    echo "respawn #$launcher_respawns" >> /tmp/launcher_respawn.log
+                    log_msg "launcher exited unexpectedly, respawning (#$launcher_respawns)"
+                    /var/upgrade/launcher -d </dev/null >/dev/null 2>&1
+                    sleep 3
+                fi
+            fi
+        done
     else
         log_msg "ALIVE_CHECK_FAILED: sair not running after ${ALIVE_SECONDS}s, boot is unhealthy"
         nosair=$(cat /var/upgrade/.boot_nosair_count 2>/dev/null)

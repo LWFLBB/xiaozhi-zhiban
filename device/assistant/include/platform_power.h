@@ -113,6 +113,8 @@ int platform_radio_play(const char *url, unsigned int seq);
  * @brief 立即停止网络电台
  */
 void platform_radio_stop(void);
+/* 非阻塞版本: 登记停止请求立即返回, 收尾转后台(用于唤醒/退出等对时延敏感的路径) */
+void platform_radio_stop_async(void);
 void platform_radio_stop_with_seq(unsigned int seq);
 
 /**

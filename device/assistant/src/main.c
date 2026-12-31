@@ -60,6 +60,7 @@
 #include "mcp_handler.h"
 #include "api_server.h"
 extern void platform_radio_stop(void);
+extern void platform_radio_stop_async(void);
 extern void platform_music_stop(void);
 #include "app_context.h"
 
@@ -972,9 +973,9 @@ static void on_wakeup_event(int wakeup_type, void *user_data)
     app_context_t *app = (app_context_t *)user_data;
     uint64_t now = get_time_ms();
 
-    if (!app->wakeup.started)
+    if (!app->wakeup.started || app->wakeup_disabled_by_ipc)
     {
-        PLOG_D("WAKEUP", "唤醒检测未启动, 忽略唤醒");
+        PLOG_D("WAKEUP", "唤醒检测未启动或已被平台禁用, 忽略唤醒");
         return;
     }
 
@@ -2092,10 +2093,14 @@ static void proc_sys_msg(void *msg_ptr)
         break;
     case MSG_SAIR_ENABLE: /* MSG_SAIR_ENABLE: 平台SDK IPC消息ID - 启用助手 */
         PLOG_I("IPC", "MSG_SAIR_ENABLE");
+        g_app.wakeup_disabled_by_ipc = 0;
         wakeup_resume_feed(&g_app.wakeup);
         break;
     case MSG_SAIR_DISABLE:
         PLOG_I("IPC", "MSG_SAIR_DISABLE");
+        /* 置位后主循环的 feed 自愈与唤醒启动均不再插手, 否则下一拍就会把暂停恢复掉,
+         * 平台的禁用语义形同虚设并刷 "feed 意外未激活" 日志 */
+        g_app.wakeup_disabled_by_ipc = 1;
         wakeup_pause_feed(&g_app.wakeup);
         /* R-12: 禁用语义 = 静默 -- 丢弃过期唤醒事件; 进行中的会话由 STOP/QUIT 或自然路径收束 */
         g_app.pending_wakeup = 0;
@@ -2413,7 +2418,7 @@ static void on_state_changed(xiaozhi_state_t from, xiaozhi_state_t to, void *use
             do_session_cleanup(app, now, prev_state_enter_time_ms);
         }
         app->wakeup_cooldown_done = 0;
-        if (app->wakeup.started && !wakeup_is_feed_active(&app->wakeup))
+        if (app->wakeup.started && !wakeup_is_feed_active(&app->wakeup) && !app->wakeup_disabled_by_ipc)
         {
             wakeup_resume_feed(&app->wakeup);
             if (app->pending_wakeup)
@@ -2773,9 +2778,11 @@ static void process_pending_wakeup(app_context_t *app)
     app->pending_wakeup = 0;
 
     /* 语音唤醒的 音乐/电台 停止统一在主线程执行(原先在录音线程的 on_wakeup_event 内,
-     * platform_radio_stop 要等电台线程释放互斥锁, 会阻塞录音线程) */
+     * platform_radio_stop 要等电台线程释放互斥锁, 会阻塞录音线程)。
+     * 电台收尾可能卡在 smart_player IPC 约 3s(真机实测), 唤醒路径用非阻塞版本:
+     * 立即登记停止请求, 电台线程从 IPC 返回后自行 stop/close, 不拖慢本次唤醒响应。 */
     platform_music_stop();
-    platform_radio_stop();
+    platform_radio_stop_async();
 
     xiaozhi_state_t state = state_machine_get_state(&app->sm);
     PLOG_I("WAKEUP", "在 %s 状态处理唤醒, type=%d",
@@ -3994,7 +4001,7 @@ int main(int argc, char *argv[])
         {
             xiaozhi_state_t cur_state = state_machine_get_state(&app->sm);
             if ((cur_state == kStateIdle || cur_state == kStateActivating) &&
-                app->wakeup.initialized && !app->wakeup.started)
+                app->wakeup.initialized && !app->wakeup.started && !app->wakeup_disabled_by_ipc)
             {
                 if (!app->wakeup_cooldown_done)
                 {
@@ -4035,7 +4042,8 @@ int main(int argc, char *argv[])
              * 音频(实测: 会话结束后唤醒失灵). 主循环周期检查强制恢复 */
             if ((cur_state == kStateIdle || cur_state == kStateActivating) &&
                 app->wakeup.started &&
-                !wakeup_is_feed_active(&app->wakeup))
+                !wakeup_is_feed_active(&app->wakeup) &&
+                !app->wakeup_disabled_by_ipc)
             {
                 wakeup_resume_feed(&app->wakeup);
                 PLOG_W("WAKEUP", "feed 意外未激活, 已自愈恢复");
@@ -4112,8 +4120,9 @@ int main(int argc, char *argv[])
     g_running = 0;
     PLOG_I("MAIN", "事件循环已退出");
 
-    /* 退出前立即中止电台重连线程，防止后台电台阻塞退出或变成无主播放 */
-    platform_radio_stop();
+    /* 退出前立即中止电台重连线程，防止后台电台阻塞退出或变成无主播放
+     * (用非阻塞版本: 不让退出流程卡在电台 IPC 上) */
+    platform_radio_stop_async();
 
     /* 等待消息接收线程结束 */
     app->msg_thread_running = 0;

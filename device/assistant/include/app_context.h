@@ -68,6 +68,7 @@ typedef struct app_context_t {
     int needs_activation;
     volatile int ignore_tts_audio;
     int wakeup_cooldown_done;
+    volatile int wakeup_disabled_by_ipc; /* 平台 MSG_SAIR_DISABLE 置 1: feed 自愈/启动均让位, 直到 MSG_SAIR_ENABLE */
     volatile int pending_key_exit;
     volatile int pending_key_home;
     volatile int pending_wakeup;

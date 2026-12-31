@@ -2547,27 +2547,99 @@ static void radio_write_status(const char *state, int playing, uint32_t seq)
     rename("/tmp/radio_status.json.tmp", "/tmp/radio_status.json");
 }
 
-static void radio_do_stop(uint32_t seq)
+/* 异步停止的收尾线程: 等拉流线程释放 g_radio_mutex 后再登记 seq。
+ * 仅当发起停止时的代数未被更新的播发覆盖时才写, 防止迟到的收尾把新电台的 seq/status 写坏。 */
+typedef struct {
+    uint32_t seq;
+    uint32_t gen;
+} radio_stop_req_t;
+
+static void *radio_stop_waiter(void *arg)
+{
+    radio_stop_req_t req = *(radio_stop_req_t *)arg;
+    free(arg);
+    pthread_mutex_lock(&g_radio_mutex);
+    if (g_radio_gen == req.gen)
+        g_radio_seq = req.seq;
+    int still_current = (g_radio_gen == req.gen);
+    pthread_mutex_unlock(&g_radio_mutex);
+    if (still_current)
+        radio_write_status("stopped", 0, req.seq);
+    return NULL;
+}
+
+/* wait_sync=1: 阻塞等拉流线程收尾(抢占播放/工作台 stop 语义, 保证旧线程的 splayer_stop/close
+ *               不会误杀随后新起的播放);
+ * wait_sync=0: 只登记停止请求并立即返回。2026-12-31 真机: 电台起播期间 smart_player 的单次
+ *               IPC 可阻塞约 3s, 唤醒/退出路径同步等待会把响应拖慢 3s(修复前甚至卡住录音线程)。
+ *               拉流线程一旦从 IPC 返回即检测到请求并 stop/close, 收尾转后台线程登记。 */
+static void radio_do_stop(uint32_t seq, int wait_sync)
 {
     g_radio_stop_req = 1;
     g_radio_playing = 0;
-    g_radio_gen++;
-    /* 串行等待正在收尾的拉流线程退出（thread 全程持有 g_radio_mutex），
-     * 避免旧线程稍后 splayer_stop/close 误杀新起的电台 */
-    pthread_mutex_lock(&g_radio_mutex);
-    g_radio_seq = seq;
-    pthread_mutex_unlock(&g_radio_mutex);
-    radio_write_status("stopped", 0, seq);
+    uint32_t gen = ++g_radio_gen;
+
+    if (pthread_mutex_trylock(&g_radio_mutex) == 0)
+    {
+        g_radio_seq = seq;
+        pthread_mutex_unlock(&g_radio_mutex);
+        radio_write_status("stopped", 0, seq);
+        return;
+    }
+    if (wait_sync)
+    {
+        /* 串行等待正在收尾的拉流线程退出（thread 全程持有 g_radio_mutex），
+         * 避免旧线程稍后 splayer_stop/close 误杀新起的电台 */
+        pthread_mutex_lock(&g_radio_mutex);
+        g_radio_seq = seq;
+        pthread_mutex_unlock(&g_radio_mutex);
+        radio_write_status("stopped", 0, seq);
+        return;
+    }
+
+    radio_stop_req_t *req = (radio_stop_req_t *)malloc(sizeof(*req));
+    pthread_t tid;
+    pthread_attr_t attr;
+    int spawned = 0;
+    if (req)
+    {
+        req->seq = seq;
+        req->gen = gen;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&attr, 32 * 1024);
+        spawned = (pthread_create(&tid, &attr, radio_stop_waiter, req) == 0);
+        pthread_attr_destroy(&attr);
+        if (!spawned)
+            free(req);
+    }
+    if (spawned)
+    {
+        PLOG_I("RADIO", "电台停止请求已登记(拉流线程仍在收尾), 本次唤醒不等待");
+        radio_write_status("stopped", 0, seq);
+    }
+    else
+    {
+        pthread_mutex_lock(&g_radio_mutex);
+        g_radio_seq = seq;
+        pthread_mutex_unlock(&g_radio_mutex);
+        radio_write_status("stopped", 0, seq);
+    }
 }
 
 void platform_radio_stop(void)
 {
-    radio_do_stop(0);
+    radio_do_stop(0, 1);
+}
+
+void platform_radio_stop_async(void)
+{
+    radio_do_stop(0, 0);
 }
 
 void platform_radio_stop_with_seq(unsigned int seq)
 {
-    radio_do_stop((uint32_t)seq);
+    radio_do_stop((uint32_t)seq, 1);
 }
 
 int platform_radio_is_playing(void)
