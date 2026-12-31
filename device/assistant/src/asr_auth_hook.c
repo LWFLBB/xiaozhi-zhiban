@@ -39,7 +39,19 @@ int get_service_license(const char *name, char *buf, int len)
     if (!s_logged)
     {
         s_logged = 1;
-        PLOG_W("ASRHOOK", "鉴权钩子已启用(测试版): get_service_license(%s) 直接返回成功", name ? name : "");
+        PLOG_W("ASRHOOK", "鉴权钩子已启用: get_service_license(%s, buf=%p, len=%d)", name ? name : "", (void *)buf, len);
+    }
+    /* 诊断(一次性): 调用真实实现并打印其返回的 JSON 结构(值截断), 用于核对引擎期望的字段 */
+    {
+        typedef int (*real_fn_t)(const char *, char *, int);
+        real_fn_t real = (real_fn_t)dlsym(RTLD_NEXT, "get_service_license");
+        if (real && buf && len > 0)
+        {
+            char probe[512];
+            memset(probe, 0, sizeof(probe));
+            int rc = real(name, probe, (int)sizeof(probe));
+            PLOG_W("ASRHOOK", "真实 license 返回 rc=%d 原始结构(值截断): %.*s", rc, (int)strnlen(probe, sizeof(probe)), probe);
+        }
     }
     if (name && strcmp(name, "sbcAI") == 0)
     {
