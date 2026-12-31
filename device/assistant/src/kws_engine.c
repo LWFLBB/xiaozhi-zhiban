@@ -93,7 +93,9 @@ static float kws_expf(float x)
 #define KWS_COOLDOWN_INF 24   /* 24 * 80ms = 1.92 s refractory cooldown */
 
 #define KWS_MAGIC        0x53574B5Au /* "ZKWS" little-endian */
-#define KWS_EXPECT_FLOATS 24914u
+#define KWS_MODEL_VER    2u          /* v2 = 3-class (0=bg, 1=智伴智伴, 2=你好小智) */
+#define KWS_NUM_CLASSES  3
+#define KWS_EXPECT_FLOATS 25043u
 
 struct kws_engine {
     /* Model weights (all BN folded into conv w/b) */
@@ -128,6 +130,7 @@ struct kws_engine {
 
     /* Trigger debounce & cooldown */
     int consec_hits;
+    int last_cls;
     int cooldown_steps;
 
     /* Scratch activation buffers (static inside struct -> zero malloc during audio callback) */
@@ -310,8 +313,10 @@ static void pwconv1d_relu(const float *in, int cin, int tlen,
     }
 }
 
-/* Run neural network on normalized eng->feat_in [32, 128] -> probability of class 1 ("你好小智") */
-static float run_network(kws_engine_t *eng)
+/* Run neural network on normalized eng->feat_in [32, 128]
+ * Returns max wake-word probability across classes 1 ("智伴智伴") and 2 ("你好小智"),
+ * and writes winning class id (1 or 2) into *out_cls if non-NULL. */
+static float run_network(kws_engine_t *eng, int *out_cls)
 {
     /* Stem: [32, 128] -> [48, 64] */
     conv1d_relu(eng->feat_in, 32, 128, eng->stem_w, eng->stem_b, 48, 5, 2, eng->act_a);
@@ -345,21 +350,35 @@ static float run_network(kws_engine_t *eng)
         pooled[64 + ch] = mx;
     }
 
-    /* Linear(128 -> 2) + Softmax */
-    float l0 = eng->fc_b[0], l1 = eng->fc_b[1];
-    const float *w0 = eng->fc_w;
-    const float *w1 = eng->fc_w + 128;
-    for (int i = 0; i < 128; i++) {
-        l0 += pooled[i] * w0[i];
-        l1 += pooled[i] * w1[i];
+    /* Linear(128 -> 3) + Softmax */
+    float logits[KWS_NUM_CLASSES];
+    for (int c = 0; c < KWS_NUM_CLASSES; c++) {
+        float acc = eng->fc_b[c];
+        const float *wc = eng->fc_w + c * 128;
+        for (int i = 0; i < 128; i++) {
+            acc += pooled[i] * wc[i];
+        }
+        logits[c] = acc;
     }
-    float diff = l0 - l1;
-    if (diff > 40.0f) return 0.0f;
-    if (diff < -40.0f) return 1.0f;
-    return 1.0f / (1.0f + kws_expf(diff));
+    float mx = logits[0];
+    if (logits[1] > mx) mx = logits[1];
+    if (logits[2] > mx) mx = logits[2];
+    float e0 = kws_expf(logits[0] - mx);
+    float e1 = kws_expf(logits[1] - mx);
+    float e2 = kws_expf(logits[2] - mx);
+    float inv_sum = 1.0f / (e0 + e1 + e2 + 1e-12f);
+    float p1 = e1 * inv_sum; /* 智伴智伴 */
+    float p2 = e2 * inv_sum; /* 你好小智 */
+    if (p1 >= p2) {
+        if (out_cls) *out_cls = 1;
+        return p1;
+    } else {
+        if (out_cls) *out_cls = 2;
+        return p2;
+    }
 }
 
-static float run_ring_inference(kws_engine_t *eng)
+static float run_ring_inference(kws_engine_t *eng, int *out_cls)
 {
     /* Linearize mel_ring [oldest..newest] into feat_in [32, 128] and apply per-window CMVN */
     double sum = 0.0;
@@ -383,7 +402,7 @@ static float run_ring_inference(kws_engine_t *eng)
     for (int i = 0; i < total; i++) {
         eng->feat_in[i] = (eng->feat_in[i] - mu) * inv_sd;
     }
-    return run_network(eng);
+    return run_network(eng, out_cls);
 }
 
 static kws_engine_t *kws_engine_init_from_header_and_weights(const uint32_t hdr[6], float *weights)
@@ -407,7 +426,7 @@ static kws_engine_t *kws_engine_init_from_header_and_weights(const uint32_t hdr[
     eng->b3_pw  = p; p += 64 * 64;     eng->b3_pb  = p; p += 64;
     eng->b4_dw  = p; p += 64 * 3;      eng->b4_db  = p; p += 64;
     eng->b4_pw  = p; p += 64 * 64;     eng->b4_pb  = p; p += 64;
-    eng->fc_w   = p; p += 2 * 128;     eng->fc_b   = p; p += 2;
+    eng->fc_w   = p; p += KWS_NUM_CLASSES * 128; eng->fc_b = p; p += KWS_NUM_CLASSES;
 
     init_frontend_tables(eng);
     kws_engine_reset(eng);
@@ -422,7 +441,7 @@ kws_engine_t *kws_engine_create_from_mem(const void *data, size_t len)
 
     uint32_t hdr[6];
     memcpy(hdr, data, sizeof(hdr));
-    if (hdr[0] != KWS_MAGIC || hdr[1] != 1u ||
+    if (hdr[0] != KWS_MAGIC || hdr[1] != KWS_MODEL_VER ||
         hdr[2] != KWS_N_MELS || hdr[3] != KWS_WIN_FRAMES ||
         hdr[4] != KWS_EXPECT_FLOATS) {
         return NULL;
@@ -448,7 +467,7 @@ kws_engine_t *kws_engine_create(const char *model_path)
         fclose(fp);
         return NULL;
     }
-    if (hdr[0] != KWS_MAGIC || hdr[1] != 1u ||
+    if (hdr[0] != KWS_MAGIC || hdr[1] != KWS_MODEL_VER ||
         hdr[2] != KWS_N_MELS || hdr[3] != KWS_WIN_FRAMES ||
         hdr[4] != KWS_EXPECT_FLOATS) {
         fclose(fp);
@@ -488,6 +507,7 @@ void kws_engine_reset(kws_engine_t *eng)
     eng->frames_seen = 0;
     eng->hop_accum = 0;
     eng->consec_hits = 0;
+    eng->last_cls = 0;
     eng->cooldown_steps = 0;
 }
 
@@ -540,21 +560,26 @@ int kws_engine_feed_mono(kws_engine_t *eng, const int16_t *pcm, int n_samples, f
                 if (stride_peak < 48 && eng->consec_hits == 0) {
                     continue;
                 }
-                float prob = run_ring_inference(eng);
+                int cls = 0;
+                float prob = run_ring_inference(eng, &cls);
                 if (prob > max_p) max_p = prob;
 
-                float hi_thr = eng->threshold + 0.10f;
-                if (hi_thr > 0.92f) hi_thr = 0.92f;
-
+                float hi_thr = 0.992f;
                 if (prob >= eng->threshold) {
-                    eng->consec_hits++;
+                    if (eng->last_cls == cls)
+                        eng->consec_hits++;
+                    else
+                        eng->consec_hits = 1;
+                    eng->last_cls = cls;
                     if (eng->consec_hits >= 2 || prob >= hi_thr) {
-                        triggered = 1;
+                        triggered = cls; /* 1=智伴智伴, 2=你好小智 */
                         eng->consec_hits = 0;
+                        eng->last_cls = 0;
                         eng->cooldown_steps = KWS_COOLDOWN_INF;
                     }
                 } else {
                     eng->consec_hits = 0;
+                    eng->last_cls = 0;
                 }
             }
         }
@@ -585,8 +610,9 @@ int kws_engine_feed_3ch(kws_engine_t *eng, const int16_t *pcm_3ch, int n_frames,
             mono[i] = (int16_t)s;
         }
         float p = 0.0f;
-        if (kws_engine_feed_mono(eng, mono, chunk, &p))
-            triggered = 1;
+        int hit = kws_engine_feed_mono(eng, mono, chunk, &p);
+        if (hit)
+            triggered = hit;
         if (p > max_p) max_p = p;
         offset += chunk;
     }
@@ -620,5 +646,5 @@ float kws_engine_score_window(kws_engine_t *eng, const int16_t *pcm_win, int n_s
     free(emph);
 
     eng->ring_pos = 0;
-    return run_ring_inference(eng);
+    return run_ring_inference(eng, NULL);
 }

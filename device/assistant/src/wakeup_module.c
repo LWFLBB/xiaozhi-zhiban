@@ -1037,9 +1037,11 @@ static void wakeup_audio_callback(const int16_t *data, int len, void *user_data)
             if (mod->use_open_kws)
             {
                 float prob = 0.0f;
-                if (kws_engine_feed_3ch((kws_engine_t *)mod->open_kws, aligned, frames, &prob))
+                int hit_cls = kws_engine_feed_3ch((kws_engine_t *)mod->open_kws, aligned, frames, &prob);
+                if (hit_cls > 0)
                 {
-                    PLOG_I("WAKEUP", "开源KWS检测到唤醒[你好小智]! prob=%.3f", prob);
+                    const char *kw_name = (hit_cls == 1) ? "智伴智伴" : "你好小智";
+                    PLOG_I("WAKEUP", "开源KWS检测到唤醒[%s]! prob=%.3f", kw_name, prob);
                     if (mod->on_wakeup)
                         mod->on_wakeup(0, mod->wakeup_user_data);
                 }
@@ -1311,7 +1313,7 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
             g_wakeup_mod = mod;
             if (disp)
                 audio_dispatcher_register(disp, wakeup_audio_callback, mod);
-            PLOG_I("WAKEUP", "检测到 /tmp/force_open_kws, 已启动内置纯C开源唤醒引擎 [你好小智]");
+            PLOG_I("WAKEUP", "检测到 /tmp/force_open_kws, 已启动内置纯C开源唤醒引擎 [智伴智伴 / 你好小智]");
             return 0;
         }
     }
@@ -1464,8 +1466,10 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
         dlclose(mod->asr_lib);
         mod->asr_lib = NULL;
 
-        /* 若确认本机 /dev/misc_info 缺失 sbcAI（未激活尾货主板），自动切换内置纯C开源唤醒引擎[你好小智] */
-        if (rf_ret < 0)
+        /* 严格防误降级保护：仅当开机 3 秒后的后台补跑(s_init_call_seq >= 2)仍确认
+         * /dev/misc_info 缺失 sbcAI(rf_ret < 0) 且本机从未有过有效 .saveprofile.cache 时，
+         * 才判定为未激活主板并切换内置纯C开源唤醒引擎，彻底杜绝正常已激活老机器因冷启动瞬时忙被误降级。 */
+        if (rf_ret < 0 && s_init_call_seq >= 2 && access(WAKEUP_PROFILE_CACHE, F_OK) != 0)
         {
             kws_engine_t *kws = kws_engine_create("/mnt/udisk/kws_nihaoxiaozhi.bin");
             if (!kws)
@@ -1482,7 +1486,7 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
                     audio_dispatcher_register(disp, wakeup_audio_callback, mod);
                     PLOG_I("WAKEUP", "已注册音频分发器回调(开源KWS)");
                 }
-                PLOG_I("WAKEUP", "本机缺失 sbcAI 授权, 已自动切换内置纯C开源唤醒引擎 [你好小智]!");
+                PLOG_I("WAKEUP", "本机确认缺失 sbcAI 授权, 已自动切换内置纯C开源唤醒引擎 [智伴智伴 / 你好小智]!");
                 return 0;
             }
         }
@@ -1586,7 +1590,7 @@ int wakeup_start(wakeup_module_t *mod)
         kws_engine_reset((kws_engine_t *)mod->open_kws);
         mod->started = 1;
         mod->paused = 0;
-        PLOG_I("WAKEUP", "唤醒检测已启动 (内置纯C开源KWS: 你好小智)");
+        PLOG_I("WAKEUP", "唤醒检测已启动 (内置纯C开源KWS: 智伴智伴 / 你好小智)");
         return 0;
     }
 
